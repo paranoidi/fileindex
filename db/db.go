@@ -26,8 +26,9 @@ type Querier interface {
 }
 
 type DB struct {
-	*sql.DB
-	Path string
+	*sql.DB         // reads, and single-statement writes
+	w       *sql.DB // write transactions: Begin
+	Path    string
 }
 
 // Open creates the DB's parent dir and opens a pool where every connection has
@@ -42,16 +43,39 @@ type DB struct {
 // Another process may hold it open for hours alongside CLI scans: WAL lets
 // readers run during a scan's writes, and busy_timeout makes writers wait
 // their turn instead of failing.
+// Write transactions come from a second pool that opens them with BEGIN IMMEDIATE
+// (see Begin); the embedded pool keeps deferred transactions for reads.
 // ponytail: path goes into the DSN unescaped, a '?' in the DB path breaks it.
 func Open(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	sdb, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=cache_size(-65536)&_pragma=synchronous(1)&_pragma=wal_autocheckpoint(16000)")
+	dsn := path + "?_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=cache_size(-65536)&_pragma=synchronous(1)&_pragma=wal_autocheckpoint(16000)"
+	sdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	return &DB{DB: sdb, Path: path}, nil
+	w, err := sql.Open("sqlite", dsn+"&_txlock=immediate")
+	if err != nil {
+		_ = sdb.Close()
+		return nil, err
+	}
+	return &DB{DB: sdb, w: w, Path: path}, nil
+}
+
+// Begin starts a write transaction with BEGIN IMMEDIATE: it takes the write lock up
+// front, where busy_timeout waits for another writer (a scan's batch commit). A
+// deferred transaction that reads first and writes later fails at once with
+// "database is locked" when another connection committed in between, since its
+// snapshot is stale and SQLite cannot upgrade it. Read-only transactions use
+// d.DB.Begin.
+func (d *DB) Begin() (*sql.Tx, error) {
+	return d.w.Begin()
+}
+
+// Close closes both pools.
+func (d *DB) Close() error {
+	return errors.Join(d.w.Close(), d.DB.Close())
 }
 
 var schema = `
@@ -360,7 +384,7 @@ UPDATE instance SET sha256_sample = NULL WHERE sha256_sample IS NOT NULL;
 // dropping instance would otherwise cascade into file_tag.
 func (d *DB) migrateV7() error {
 	ctx := context.Background()
-	conn, err := d.Conn(ctx)
+	conn, err := d.w.Conn(ctx) // the write pool, whose connections later migrations reuse
 	if err != nil {
 		return err
 	}

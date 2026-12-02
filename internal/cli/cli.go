@@ -116,7 +116,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	err := root.Execute()
 	if a.db != nil {
-		a.db.Close()
+		_ = a.db.Close()
 	}
 	var code exitCode
 	var usage usageError

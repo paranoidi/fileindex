@@ -122,7 +122,12 @@ func TestInitSchema(t *testing.T) {
 
 func TestOpenKeepsJournalMode(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "x.db")
-	d := dbtest.Init(t, p)
+	dbtest.Init(t, p).Close()
+	// a fresh handle: WAL cannot be left while another connection is open
+	d, err := db.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d.Exec("PRAGMA journal_mode = DELETE")
 	d.Close()
 	d2, err := db.Open(p)
@@ -449,16 +454,12 @@ func TestMigrateV6(t *testing.T) {
 	root, _ := db.GetOrCreatePath(d, "/m")
 	dbtest.AddFile(t, d, "/m/old_photo.jpg", "a")
 	// turn it back into a v6 DB: no FTS objects, version 6
-	for _, q := range []string{
+	dbtest.Exec(t, d,
 		"DROP TRIGGER instance_fts_ai", "DROP TRIGGER instance_fts_ad", "DROP TRIGGER instance_fts_au",
 		dbtest.FileTagsV10,
 		"DROP TABLE instance_trigram", "DROP TABLE instance_words",
 		"DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (6)",
-	} {
-		if _, err := d.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
+	)
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Errorf("RequireSchema on v6: %v", err)
 	}
@@ -738,11 +739,7 @@ func addFast(t *testing.T, d *db.DB, dir, name string, size int64, head string) 
 
 func TestMigrateV8(t *testing.T) {
 	d := dbtest.New(t)
-	for _, q := range []string{dbtest.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)"} {
-		if _, err := d.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dbtest.Exec(t, d, dbtest.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)")
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Errorf("RequireSchema on v8: %v", err)
 	}
@@ -1458,9 +1455,7 @@ func TestMigrateV11(t *testing.T) {
 	d := dbtest.New(t)
 	dbtest.AddFile(t, d, "/m/harbor.txt", "harbor")
 	addFast(t, d, "/m", "meadow", 9000, "h")
-	if _, err := d.Exec(dbtest.SampleV11); err != nil {
-		t.Fatal(err)
-	}
+	dbtest.Exec(t, d, dbtest.SampleV11)
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Fatalf("RequireSchema = %v", err)
 	}
@@ -1509,9 +1504,7 @@ func TestUnsampledInstances(t *testing.T) {
 func TestMigrateV12(t *testing.T) {
 	d := dbtest.New(t)
 	dbtest.AddFile(t, d, "/m/harbor.txt", "harbor")
-	if _, err := d.Exec(dbtest.PrintV12); err != nil {
-		t.Fatal(err)
-	}
+	dbtest.Exec(t, d, dbtest.PrintV12)
 	var out strings.Builder
 	if err := d.Upgrade(&out); err != nil || !strings.Contains(out.String(), "schema v13") || !strings.Contains(out.String(), "schema v14") || strings.Contains(out.String(), "schema v12") {
 		t.Fatalf("Upgrade: %v, %q", err, out.String())
@@ -1537,9 +1530,7 @@ func TestMigrateV13(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(dbtest.UnhashedV13); err != nil {
-		t.Fatal(err)
-	}
+	dbtest.Exec(t, d, dbtest.UnhashedV13)
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Fatalf("RequireSchema = %v", err)
 	}
@@ -1560,4 +1551,43 @@ func dbHasTable(d *db.DB, name string) (bool, error) {
 	var n int
 	err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&n)
 	return n > 0, err
+}
+
+// A write transaction that reads before it writes waits for another writer's commit
+// instead of failing with "database is locked" on a stale snapshot.
+func TestBeginWaitsForConcurrentWriter(t *testing.T) {
+	d := dbtest.New(t)
+	scan, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scan.Exec("INSERT INTO dir (parent_id, name, name_lower) VALUES (NULL, 'harbor', 'harbor')"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() {
+		tx, err := d.Begin()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer tx.Rollback()
+		var n int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM dir").Scan(&n); err != nil {
+			done <- err
+			return
+		}
+		if _, err := tx.Exec("INSERT INTO dir (parent_id, name, name_lower) VALUES (NULL, 'lantern', 'lantern')"); err != nil {
+			done <- err
+			return
+		}
+		done <- tx.Commit()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := scan.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }

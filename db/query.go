@@ -25,7 +25,7 @@ type Match struct {
 // sorted by path. It reads in one transaction so a concurrent prune
 // or mv can't delete a dir between the instance query and the path lookups.
 func (d *DB) FindByHash(h string) ([]Match, error) {
-	tx, err := d.Begin()
+	tx, err := d.DB.Begin()
 	if err != nil {
 		return nil, err
 	}

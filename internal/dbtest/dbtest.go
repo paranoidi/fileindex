@@ -25,11 +25,31 @@ func Init(t testing.TB, p string) *db.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Close() })
+	t.Cleanup(func() { _ = d.Close() })
 	if err := d.Init(); err != nil {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// Exec runs fixture statements in one write transaction. Schema changes must go
+// through the write pool: its connections would otherwise parse DDL (an ALTER
+// TABLE in a migration) against the schema they cached before the fixture.
+func Exec(t testing.TB, d *db.DB, qs ...string) {
+	t.Helper()
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range qs {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // UnhashedV13 turns a current schema back into v13: no unhashed counts on dirs.
