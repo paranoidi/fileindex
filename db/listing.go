@@ -186,13 +186,21 @@ func parseStamp(s string) time.Time {
 // "/" is the whole index (every top-level dir); a path the index lacks totals zero.
 func (d *DB) SubtreeTotals(path string) (files, bytes int64, err error) {
 	if path == "/" {
-		err = d.sql.QueryRow(subtreeQuery, nil).Scan(&files, &bytes)
-		return files, bytes, err
+		return d.subtreeTotals(nil)
 	}
 	id, found, err := d.dirID(path)
 	if err != nil || !found {
 		return 0, 0, err
 	}
+	return d.subtreeTotals(id)
+}
+
+// SubtreeTotalsOf is SubtreeTotals for a dir a TagMatches result named, skipping the path lookup. A dir removed since totals zero.
+func (d *DB) SubtreeTotalsOf(id DirID) (files, bytes int64, err error) {
+	return d.subtreeTotals(id.id)
+}
+
+func (d *DB) subtreeTotals(id any) (files, bytes int64, err error) {
 	err = d.sql.QueryRow(subtreeQuery, id).Scan(&files, &bytes)
 	return files, bytes, err
 }

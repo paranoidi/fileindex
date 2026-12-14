@@ -114,6 +114,34 @@ func TestSubtreeTotals(t *testing.T) {
 	}
 }
 
+func TestSubtreeTotalsOf(t *testing.T) {
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/a.txt", "abc")
+	indextest.AddFile(t, d, "/m/sub/b.txt", "defgh")
+	indextest.AddFile(t, d, "/m/sub/deep/c.txt", "ij")
+	indextest.AddFile(t, d, "/other/e.txt", "z")
+	indextest.AddTag(t, d, "/m", "red")
+	indextest.AddTag(t, d, "/m/sub", "red")
+	indextest.AddTag(t, d, "/other", "red")
+	ms, err := d.TagMatches(context.Background(), []string{"red"}, true)
+	if err != nil || len(ms.Matched) != 3 {
+		t.Fatalf("TagMatches = %v, %v", ms.Matched, err)
+	}
+	want := map[string][2]int64{"/m": {3, 10}, "/m/sub": {2, 7}, "/other": {1, 1}}
+	for id := range ms.Matched {
+		var parts []string
+		for n, ok := ms.Dirs[id], true; ok; n, ok = ms.Dirs[n.Parent], n.HasParent {
+			parts = append([]string{n.Name}, parts...)
+		}
+		p := db.JoinParts(parts)
+		files, bytes, err := d.SubtreeTotalsOf(id)
+		pf, pb, perr := d.SubtreeTotals(p)
+		if err != nil || perr != nil || files != pf || bytes != pb || [2]int64{files, bytes} != want[p] {
+			t.Errorf("SubtreeTotalsOf(%s) = %d, %d, %v; SubtreeTotals = %d, %d, %v; want %v", p, files, bytes, err, pf, pb, perr, want[p])
+		}
+	}
+}
+
 func TestPathBasedForms(t *testing.T) {
 	d := indextest.New(t)
 	indextest.AddFile(t, d, "/m/a/x.txt", "x")

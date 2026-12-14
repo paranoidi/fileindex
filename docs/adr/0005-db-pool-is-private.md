@@ -6,7 +6,7 @@ The pool is now a private field of `DB`, and no `database/sql` type appears in t
 
 ## The shape of the API
 
-- **Paths in, opaque ids out.** Per-dir calls take a path (`ListDir`, `FilesUnder`, `CopyCounts`, `SubtreeTotals`, `TreeTarget`, `Duplicates` with a scope, ...); a path the index lacks answers empty and `IsDir` tells it from an empty dir. A dir id appears only in the tree-shaped result of `TagMatches`, as a comparable `DirID` that means nothing outside that call.
+- **Paths in, opaque ids out.** Per-dir calls take a path (`ListDir`, `FilesUnder`, `CopyCounts`, `SubtreeTotals`, `TreeTarget`, `Duplicates` with a scope, ...); a path the index lacks answers empty and `IsDir` tells it from an empty dir. A dir id appears only in the tree-shaped result of `TagMatches`, as a comparable `DirID`; the only call that takes one back is `SubtreeTotalsOf`, which totals a matched dir without looking its path up again (a dir removed meanwhile totals zero).
 - **Name search is one method.** `Search` takes `NameTerm`s (literal text, any-run, any-one, anchors, negation) and compiles them to LIKE and the trigram pre-filter itself. The caller keeps its own text grammar, and a `Keep` callback for filters the index cannot do, such as depth.
 - **Mtimes are `time.Time`.** `Recorded` keeps its stored nanoseconds private and has `ModTime` and `HasMtime`; `ImportRow.Mtime` is a `time.Time`, zero when empty.
 - **Test fixtures are a public package.** `indextest` seeds and inspects an index (`AddFile`, `AddTag`, `MarkUnhashed`, `FailOn`, `IsHashed`, ...), so a consumer's tests need no SQL either. It reaches the pool through `internal/dbaccess`, which only this module can import.
