@@ -155,7 +155,7 @@ func Run(ctx context.Context, d *db.DB, args []string, opt Options, r Reporter) 
 	}
 	// drop the no-EXIF hash of bare "FF D8" stored by older versions.
 	// ponytail: runs every scan (indexed, cheap); drop once old DBs are rescanned.
-	if _, err := d.Exec(`UPDATE file SET sha256_noexif_jpeg = NULL WHERE sha256_noexif_jpeg = '71563ad80061407ede9c6f316836284bd3710a520c5a792b5eda1cb703690815'`); err != nil {
+	if err := d.ClearBareJPEGHash(); err != nil {
 		return res, err
 	}
 	maxFiles := opt.BatchFiles
@@ -235,18 +235,18 @@ func reattachDirTags(d *db.DB, res Stats, log func(string)) error {
 // deletes orphaned file rows (also after a cancel, which keeps the DB tidy).
 func pruneRoots(ctx context.Context, d *db.DB, roots []string, r Reporter, res *Stats) error {
 	for _, root := range roots {
-		id, found, err := db.DirByPath(d, root)
+		isDir, err := d.IsDir(root)
 		if err != nil {
 			return err
 		}
-		if !found {
+		if !isDir {
 			continue // a scanned file, not a dir
 		}
 		var onCommit func([]string)
 		if cr, ok := r.(CommitReporter); ok {
 			onCommit = func(dirs []string) { cr.Committed(StagePrune, dirs) }
 		}
-		f, n, err := d.PruneDir(ctx, root, *id, r.Prune, r.Log, onCommit)
+		f, n, err := d.PruneDir(ctx, root, r.Prune, r.Log, onCommit)
 		res.PrunedFiles += f
 		res.PrunedDirs += n
 		if ctx.Err() != nil {

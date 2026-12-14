@@ -9,12 +9,12 @@ import (
 
 // InstanceID finds the instance at an absolute file path.
 func (d *DB) InstanceID(path string) (int64, bool, error) {
-	dirID, found, err := DirByPath(d, filepath.Dir(path))
+	dirID, found, err := dirByPath(d.sql, filepath.Dir(path))
 	if err != nil || !found {
 		return 0, false, err
 	}
 	var id int64
-	err = d.QueryRow("SELECT id FROM instance WHERE dir_id = ? AND filename = ?", *dirID, filepath.Base(path)).Scan(&id)
+	err = d.sql.QueryRow("SELECT id FROM instance WHERE dir_id = ? AND filename = ?", *dirID, filepath.Base(path)).Scan(&id)
 	if err == sql.ErrNoRows {
 		return 0, false, nil
 	}
@@ -23,12 +23,12 @@ func (d *DB) InstanceID(path string) (int64, bool, error) {
 
 // MoveInstance moves an instance to the dir at dstDir (created as needed) under name.
 func (d *DB) MoveInstance(id int64, dstDir, name string) error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	dirID, err := GetOrCreatePath(tx, dstDir)
+	dirID, err := getOrCreatePath(tx, dstDir)
 	if err != nil {
 		return err
 	}
@@ -52,12 +52,12 @@ func (d *DB) MoveInstance(id int64, dstDir, name string) error {
 
 // MoveDir re-parents and renames a dir; its subtree follows.
 func (d *DB) MoveDir(id int64, dstParent, name string) error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	parent, err := GetOrCreatePath(tx, dstParent)
+	parent, err := getOrCreatePath(tx, dstParent)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func (d *DB) MoveDir(id int64, dstParent, name string) error {
 // kept once, and a filename on both sides is an error naming the file.
 // Returns dir rows re-parented and instances moved.
 func (d *DB) MergeDir(src, dst int64) (dirs, files int64, err error) {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -134,7 +134,7 @@ func mergeDir(tx *sql.Tx, src, dst int64) (dirs, files int64, err error) {
 	err = tx.QueryRow(`SELECT s.filename FROM instance s JOIN instance t ON t.dir_id = ? AND t.filename = s.filename
 WHERE s.dir_id = ? ORDER BY s.filename LIMIT 1`, dst, src).Scan(&clash)
 	if err == nil {
-		p, _ := BuildFilePath(tx, &dst, clash)
+		p, _ := buildFilePath(tx, &dst, clash)
 		return 0, 0, fmt.Errorf("Cannot merge: %s exists in both source and destination", p)
 	} else if err != sql.ErrNoRows {
 		return 0, 0, err
@@ -206,7 +206,7 @@ func (d *DB) Move(src, dst string, check func(isDir bool) error) (Moved, error) 
 	if src == dst {
 		return m, nil
 	}
-	srcDir, isDir, err := DirByPath(d, src)
+	srcDir, isDir, err := dirByPath(d.sql, src)
 	if err != nil {
 		return m, err
 	}
@@ -235,7 +235,7 @@ func (d *DB) Move(src, dst string, check func(isDir bool) error) (Moved, error) 
 		}
 		m.Files = 1
 	default:
-		dstDir, exists, err := DirByPath(d, dst)
+		dstDir, exists, err := dirByPath(d.sql, dst)
 		if err != nil {
 			return m, err
 		}
@@ -251,4 +251,15 @@ func (d *DB) Move(src, dst string, check func(isDir bool) error) (Moved, error) 
 		}
 	}
 	return m, nil
+}
+
+// bareJPEGHash is the SHA-256 of "FF D8", the no-EXIF hash older versions stored for a JPEG that
+// had nothing after its SOI marker.
+const bareJPEGHash = "71563ad80061407ede9c6f316836284bd3710a520c5a792b5eda1cb703690815"
+
+// ClearBareJPEGHash drops the no-EXIF hash of bare "FF D8" stored by older versions.
+// ponytail: scan runs it every time (indexed, cheap); drop once old DBs are rescanned.
+func (d *DB) ClearBareJPEGHash() error {
+	_, err := d.sql.Exec("UPDATE file SET sha256_noexif_jpeg = NULL WHERE sha256_noexif_jpeg = ?", bareJPEGHash)
+	return err
 }

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
 	"github.com/paranoidi/fileindex/scan"
 )
 
@@ -25,7 +25,7 @@ func BenchmarkCommitScanBatch(b *testing.B) {
 	const total, batch = 20000, 200
 	for b.Loop() {
 		b.StopTimer()
-		d := dbtest.New(b)
+		d := indextest.New(b)
 		r := rand.New(rand.NewPCG(1, 2))
 		files := make([]db.ScannedFile, total)
 		for i := range files {
@@ -49,7 +49,7 @@ func BenchmarkPruneDir(b *testing.B) {
 	const total = 20000
 	for b.Loop() {
 		b.StopTimer()
-		d := dbtest.New(b)
+		d := indextest.New(b)
 		root := b.TempDir()
 		files := make([]db.ScannedFile, total)
 		for i := range files {
@@ -67,12 +67,8 @@ func BenchmarkPruneDir(b *testing.B) {
 		if _, err := d.CommitScanBatch(files); err != nil {
 			b.Fatal(err)
 		}
-		id, _, err := db.DirByPath(d, root)
-		if err != nil {
-			b.Fatal(err)
-		}
 		b.StartTimer()
-		n, _, err := d.PruneDir(context.Background(), root, *id, nil, func(string) {}, nil)
+		n, _, err := d.PruneDir(context.Background(), root, nil, func(string) {}, nil)
 		if err != nil || n != total {
 			b.Fatal(n, err)
 		}
@@ -93,7 +89,7 @@ INSERT INTO dir (id, parent_id, name, name_lower) SELECT i, 1 + (i - 2) / 10, 'd
 // dirs, as hashing does. Its cost should follow the files, not dirs x pages.
 func BenchmarkUnhashedPaging(b *testing.B) {
 	const dirs, files = 100000, 5000
-	d := dbtest.New(b)
+	d := indextest.New(b)
 	seedDirs(b, d, dirs)
 	if _, err := d.Exec(`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?)
 INSERT INTO instance (dir_id, filename, filename_lower, size) SELECT 2 + i * 19, 'f' || i, 'f' || i, 1 FROM s`, files); err != nil {
@@ -155,17 +151,12 @@ SELECT id, 2 + (id * 37 + 1) % 1000, 'g' || id, 'g' || id, 1 FROM file`); err !=
 // BenchmarkDuplicates reads the groups of 100k duplicated files, from the whole
 // index and from one subtree, whose cost should follow the subtree.
 func BenchmarkDuplicates(b *testing.B) {
-	d := dbtest.New(b)
+	d := indextest.New(b)
 	seedDuplicates(b, d, 100000)
-	sub := int64(2)
-	ids, err := db.TreeIDs(d, &sub, true)
-	if err != nil || len(ids) < 2 {
-		b.Fatal(ids, err)
-	}
 	for _, c := range []struct {
 		name   string
-		filter []int64
-	}{{"all", nil}, {"filtered", ids}} {
+		filter []string
+	}{{"all", nil}, {"filtered", []string{"/d2"}}} {
 		b.Run(c.name, func(b *testing.B) {
 			for b.Loop() {
 				if groups, err := d.Duplicates(c.filter, false); err != nil || len(groups) == 0 {
@@ -179,7 +170,7 @@ func BenchmarkDuplicates(b *testing.B) {
 // BenchmarkDeleteOrphans sweeps 500k file rows with none to delete: what every
 // scan that changes something pays.
 func BenchmarkDeleteOrphans(b *testing.B) {
-	d := dbtest.New(b)
+	d := indextest.New(b)
 	seedFiles(b, d, 500000)
 	for b.Loop() {
 		if n, err := d.DeleteOrphanedFiles(); err != nil || n != 0 {
@@ -197,7 +188,7 @@ func BenchmarkRemoveTree(b *testing.B) {
 		files int
 	}{{"empty", 0}, {"small", 100}, {"large", 100000}} {
 		b.Run(bc.name, func(b *testing.B) {
-			d := dbtest.New(b)
+			d := indextest.New(b)
 			seedFiles(b, d, 500000)
 			for b.Loop() {
 				b.StopTimer()
@@ -238,7 +229,7 @@ func (nopReporter) Log(string)                 {}
 // BenchmarkRescan rescans an unchanged tree of 2k files in 200 dirs: walk, skip
 // check and prune, with nothing to write or hash.
 func BenchmarkRescan(b *testing.B) {
-	d := dbtest.New(b)
+	d := indextest.New(b)
 	root := b.TempDir()
 	for i := range 2000 {
 		dir := filepath.Join(root, fmt.Sprintf("a%d", i/200), fmt.Sprintf("b%d", i/10))
@@ -269,17 +260,13 @@ func BenchmarkListDirTagged(b *testing.B) {
 		tagged bool
 	}{{"untagged", false}, {"tagged", true}} {
 		b.Run(bc.name, func(b *testing.B) {
-			d := dbtest.New(b)
+			d := indextest.New(b)
 			files := make([]db.ScannedFile, 5000)
 			for i := range files {
 				s := fmt.Sprintf("%064d", i)
 				files[i] = db.ScannedFile{Dir: "/m/d", Name: fmt.Sprintf("f%d", i), Size: 1, Mtime: time.Unix(1700000000, 0), MD5: s[32:], SHA256: s}
 			}
 			if _, err := d.CommitScanBatch(files); err != nil {
-				b.Fatal(err)
-			}
-			id, _, err := db.DirByPath(d, "/m/d")
-			if err != nil {
 				b.Fatal(err)
 			}
 			if bc.tagged {
@@ -296,7 +283,7 @@ func BenchmarkListDirTagged(b *testing.B) {
 				}
 			}
 			for b.Loop() {
-				if files, _, err := d.ListDir(*id); err != nil || len(files) != 5000 {
+				if files, _, err := d.ListDir("/m/d"); err != nil || len(files) != 5000 {
 					b.Fatal(len(files), err)
 				}
 			}
@@ -306,7 +293,7 @@ func BenchmarkListDirTagged(b *testing.B) {
 
 // BenchmarkRescanAll rewalks and rehashes 2k files with -a, half of them tagged.
 func BenchmarkRescanAll(b *testing.B) {
-	d := dbtest.New(b)
+	d := indextest.New(b)
 	root := b.TempDir()
 	for i := range 2000 {
 		dir := filepath.Join(root, fmt.Sprintf("a%d", i/200))
@@ -344,7 +331,7 @@ func BenchmarkReattachDirTags(b *testing.B) {
 	const dirs, perDir, tagged = 1000, 100, 500
 	for b.Loop() {
 		b.StopTimer()
-		d := dbtest.New(b)
+		d := indextest.New(b)
 		file := func(dir string, i int) db.ScannedFile {
 			h := sha256.Sum256(fmt.Append(nil, i))
 			s := hex.EncodeToString(h[:])

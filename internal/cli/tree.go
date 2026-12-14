@@ -84,12 +84,12 @@ func setDiff(a, b []string) int {
 func (b *treeBuilder) build(path, name string) (*treeNode, error) {
 	n := &treeNode{name: name, path: path}
 	var dbFiles, dbDirs, fsFiles, fsDirs []string
-	id, found, err := db.DirByPath(b.d, path)
+	found, err := b.d.IsDir(path)
 	if err != nil {
 		return nil, err
 	}
 	if found {
-		files, subdirs, err := b.d.ListDir(*id)
+		files, subdirs, err := b.d.ListDir(path)
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +99,7 @@ func (b *treeBuilder) build(path, name string) (*treeNode, error) {
 		for _, s := range subdirs {
 			dbDirs = append(dbDirs, s.Name)
 		}
-		if n.tags, err = b.d.DirTags(*id); err != nil {
+		if n.tags, err = b.d.DirTags(path); err != nil {
 			return nil, err
 		}
 	}
@@ -229,7 +229,7 @@ func treeCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, inDB, err := db.DirByPath(d, path)
+			inDB, err := d.IsDir(path)
 			if err != nil {
 				return err
 			}

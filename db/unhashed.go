@@ -25,7 +25,7 @@ func (m unhashedDeltas) add(dir *int64, n int64) {
 
 // bumpUnhashed adds each delta to its dir and to every ancestor, in one
 // statement. Seeds that share ancestors sum there. Zero sums are not written.
-func bumpUnhashed(q Querier, deltas unhashedDeltas) error {
+func bumpUnhashed(q querier, deltas unhashedDeltas) error {
 	pairs := make([][2]int64, 0, len(deltas))
 	for id, n := range deltas {
 		if n != 0 {
@@ -52,7 +52,7 @@ FROM (SELECT id, SUM(n) AS n FROM up GROUP BY id HAVING SUM(n) <> 0) s WHERE dir
 // Recount rebuilds every dir's unhashed count from the instances: a repair for a
 // database whose counts were damaged, and what the schema migration runs.
 func (d *DB) Recount() error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (d *DB) Recount() error {
 // instances.
 // ponytail: costs unhashed dirs x depth; a top-down pass over the tree would
 // not, if that ever shows.
-func recount(q Querier) error {
+func recount(q querier) error {
 	if _, err := q.Exec("UPDATE dir SET unhashed_below = 0 WHERE unhashed_below <> 0"); err != nil {
 		return err
 	}

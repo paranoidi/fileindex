@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
 )
 
 // Merging a dir into an ancestor must not let a child of the source match the
@@ -42,7 +42,7 @@ func TestMergeIntoAncestor(t *testing.T) {
 	}} {
 		for _, via := range []string{"Move", "MergeDir"} {
 			t.Run(c.name+"/"+via, func(t *testing.T) {
-				d := dbtest.New(t)
+				d := indextest.New(t)
 				var disc []db.DiscoveredFile
 				for _, p := range c.files {
 					disc = append(disc, db.DiscoveredFile{Dir: filepath.Dir(p), Name: filepath.Base(p), Size: 1, Mtime: time.Unix(1700000000, 0)})
@@ -68,8 +68,7 @@ func TestMergeIntoAncestor(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				root, _, _ := db.DirByPath(d, "/r")
-				found, err := d.FindByName("*", *root, true, false)
+				found, err := d.FindByName("*", "/r", true, false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -83,7 +82,7 @@ func TestMergeIntoAncestor(t *testing.T) {
 					t.Fatalf("files = %v, want %v", got, want)
 				}
 				for _, p := range c.want { // the name indexes follow the move
-					if f, err := d.FindByName(filepath.Base(p), *root, true, false); err != nil || len(f) != 1 || f[0].Path != p {
+					if f, err := d.FindByName(filepath.Base(p), "/r", true, false); err != nil || len(f) != 1 || f[0].Path != p {
 						t.Errorf("FindByName(%s) = %v, %v", filepath.Base(p), f, err)
 					}
 				}
@@ -115,8 +114,8 @@ func TestMergeIntoAncestor(t *testing.T) {
 
 // MergeDir refuses a dst that is src or inside it.
 func TestMergeDirIntoItself(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/r/lake/pike/perch.txt", "perch")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/r/lake/pike/perch.txt", "perch")
 	lake, _, _ := db.DirByPath(d, "/r/lake")
 	pike, _, _ := db.DirByPath(d, "/r/lake/pike")
 	for _, p := range [][2]int64{{*lake, *lake}, {*lake, *pike}} {

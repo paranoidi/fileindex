@@ -42,21 +42,21 @@ func findCmd(a *app) *cobra.Command {
 			if err := d.RequireSchema(); err != nil {
 				return err
 			}
-			id, found, err := db.DirByPath(d, path)
+			found, err := d.IsDir(path)
 			if err != nil {
 				return err
 			}
 			var results []db.Found
 			switch {
 			case found && words:
-				if results, err = d.FindByWords(pattern, *id); err != nil {
+				if results, err = d.FindByWords(pattern, path); err != nil {
 					if strings.Contains(err.Error(), "SQL logic error") { // the statement is fixed, so the query is at fault
 						return usageError{fmt.Errorf("invalid word query '%s': %v", pattern, err)}
 					}
 					return err
 				}
 			case found:
-				if results, err = d.FindByName(pattern, *id, typ != "d", typ != "f"); err != nil {
+				if results, err = d.FindByName(pattern, path, typ != "d", typ != "f"); err != nil {
 					return err
 				}
 			}

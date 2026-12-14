@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
 	"github.com/paranoidi/fileindex/scan"
 )
 
@@ -67,7 +67,7 @@ func resolvedTemp(t *testing.T) string {
 }
 
 func TestCommitReporterWalkAndHash(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root := resolvedTemp(t)
 	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
 	writeAt(t, filepath.Join(a, "one.txt"), "1")
@@ -110,7 +110,7 @@ func TestCommitReporterWalkAndHash(t *testing.T) {
 }
 
 func TestCommitReporterPrune(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root := resolvedTemp(t)
 	a := filepath.Join(root, "a")
 	writeAt(t, filepath.Join(a, "stays.txt"), "1")
@@ -146,12 +146,10 @@ func TestCommitReporterPrune(t *testing.T) {
 }
 
 func TestCommitReporterSilentWhenCommitFails(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root := resolvedTemp(t)
 	writeAt(t, filepath.Join(root, "a", "one.txt"), "1")
-	if _, err := d.Exec("CREATE TRIGGER refuse BEFORE INSERT ON instance BEGIN SELECT RAISE(ABORT, 'refused'); END"); err != nil {
-		t.Fatal(err)
-	}
+	indextest.FailOn(t, d, "instance", "INSERT")
 	r := &commitRecorder{}
 	if _, err := scan.Run(context.Background(), d, []string{root}, scan.Options{}, r); err == nil {
 		t.Fatal("the test needs the commit to fail")
@@ -162,7 +160,7 @@ func TestCommitReporterSilentWhenCommitFails(t *testing.T) {
 }
 
 func TestCommitReporterCancelReportsOnlyWhatCommitted(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root := resolvedTemp(t)
 	for _, n := range []string{"a", "b", "c", "d"} {
 		writeAt(t, filepath.Join(root, n, "f.txt"), n)

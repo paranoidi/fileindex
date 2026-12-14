@@ -20,8 +20,8 @@ type side struct {
 	missing, extra []string
 }
 
-func (a *app) loadSide(d *db.DB, path string, id int64, recursive bool) (*side, error) {
-	entries, err := d.FilesUnder(id, recursive)
+func (a *app) loadSide(d *db.DB, path string, recursive bool) (*side, error) {
+	entries, err := d.FilesUnder(path, recursive)
 	if err != nil {
 		return nil, err
 	}
@@ -61,14 +61,14 @@ func diffCmd(a *app) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				id, found, err := db.DirByPath(d, path)
+				found, err := d.IsDir(path)
 				if err != nil {
 					return err
 				}
 				if !found {
 					return fmt.Errorf("%s path '%s' not found in database", label, path)
 				}
-				if sides[i], err = a.loadSide(d, path, *id, recursive); err != nil {
+				if sides[i], err = a.loadSide(d, path, recursive); err != nil {
 					return err
 				}
 			}

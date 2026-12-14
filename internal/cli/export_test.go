@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/paranoidi/fileindex/db"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 const csvHeader = "md5,sha256,sha256_noexif_jpeg,sha256_sample,filesize,file_created_at,file_last_seen,path,filename,mtime,instance_created_at,instance_last_seen\r\n"
@@ -62,7 +64,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 	// the PNG's empty noexif field is NULL again, so it is not a duplicate of anything
 	var n int
-	d2.QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg = ''").Scan(&n)
+	dbaccess.SQL(d2).QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg = ''").Scan(&n)
 	if n != 0 {
 		t.Errorf("%d files with '' noexif", n)
 	}
@@ -93,7 +95,7 @@ func TestImportDefaults(t *testing.T) {
 	p := writeCSV(t, strings.TrimSuffix(csvHeader, "\r\n"), md5A+","+shaA+",,,5,,,/m,a.jpg,,,")
 	h.mustRun("import", p)
 	var n int
-	d.QueryRow("SELECT COUNT(*) FROM file f JOIN instance i ON i.file_id = f.id WHERE f.created_at IS NOT NULL AND f.last_seen IS NOT NULL AND i.created_at IS NOT NULL AND i.last_seen IS NOT NULL AND i.mtime IS NULL AND f.sha256_sample IS NULL").Scan(&n)
+	dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM file f JOIN instance i ON i.file_id = f.id WHERE f.created_at IS NOT NULL AND f.last_seen IS NOT NULL AND i.created_at IS NOT NULL AND i.last_seen IS NOT NULL AND i.mtime IS NULL AND f.sha256_sample IS NULL").Scan(&n)
 	if n != 1 {
 		t.Error("defaults not applied, or empty fields not NULL")
 	}
@@ -106,7 +108,7 @@ func TestImportLocationClash(t *testing.T) {
 	h.mustRun("import", writeCSV(t, head, md5A+","+shaA+",,,5,,,/m,a.jpg,,,"))
 	h.mustRun("import", writeCSV(t, head, md5B+","+shaB+",,,7,,,/m,a.jpg,,,"))
 	var md5 string
-	d.QueryRow("SELECT f.md5 FROM instance i JOIN file f ON f.id = i.file_id WHERE i.filename = 'a.jpg'").Scan(&md5)
+	dbaccess.SQL(d).QueryRow("SELECT f.md5 FROM instance i JOIN file f ON f.id = i.file_id WHERE i.filename = 'a.jpg'").Scan(&md5)
 	if md5 != md5B || count(t, d, "instance") != 1 {
 		t.Errorf("instance points at %s, %d instances", md5, count(t, d, "instance"))
 	}
@@ -151,10 +153,10 @@ func TestImportValidation(t *testing.T) {
 	}
 
 	// a batch the DB rejects makes the command exit 1
-	d.Exec("CREATE TRIGGER fail BEFORE INSERT ON instance BEGIN SELECT RAISE(ABORT, 'boom'); END")
+	indextest.FailOn(t, d, "instance", "INSERT")
 	code, out, errOut = h.run("import", writeCSV(t, head, md5A+","+shaA+",,,1,,,/m,a.jpg,,,"))
 	if code != 1 || !strings.Contains(out, "Files imported: 0\nInstances imported: 0\n") ||
-		!strings.Contains(errOut, "\nErrors during import:\n  Database error during batch import: ") || !strings.Contains(errOut, "boom") {
+		!strings.Contains(errOut, "\nErrors during import:\n  Database error during batch import: ") || !strings.Contains(errOut, "refused") {
 		t.Errorf("failed batch: exit %d %q %q", code, out, errOut)
 	}
 
@@ -169,7 +171,7 @@ func TestImportExportMtime(t *testing.T) {
 	head := strings.TrimSuffix(csvHeader, "\r\n")
 	h.mustRun("import", writeCSV(t, head, md5A+","+shaA+",,,5,,,/m,a.jpg,2024-01-02T05:04:05.5+02:00,,"))
 	var got int64
-	d.QueryRow("SELECT mtime FROM instance").Scan(&got)
+	dbaccess.SQL(d).QueryRow("SELECT mtime FROM instance").Scan(&got)
 	if want := time.Date(2024, 1, 2, 3, 4, 5, 500000000, time.UTC).UnixNano(); got != want {
 		t.Errorf("mtime %d, want %d", got, want)
 	}

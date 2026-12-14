@@ -10,10 +10,10 @@ import (
 // Dir ids are *int64: nil is the virtual root above the top-level dirs (the
 // "/" row for absolute paths), so lookups use SQL's `parent_id IS ?`.
 
-// GetOrCreateDir finds name under parent or inserts it. A found dir is not
+// getOrCreateDir finds name under parent or inserts it. A found dir is not
 // written: touching last_seen, which nothing reads, made every rescan rewrite
 // the whole dir table.
-func GetOrCreateDir(q Querier, parent *int64, name string) (int64, error) {
+func getOrCreateDir(q querier, parent *int64, name string) (int64, error) {
 	var id int64
 	err := q.QueryRow("SELECT id FROM dir WHERE parent_id IS ? AND name = ?", parent, name).Scan(&id)
 	if err != sql.ErrNoRows {
@@ -26,14 +26,14 @@ func GetOrCreateDir(q Querier, parent *int64, name string) (int64, error) {
 	return res.LastInsertId()
 }
 
-// GetOrCreatePath creates every component of path; "" and "." give nil.
-func GetOrCreatePath(q Querier, path string) (*int64, error) {
+// getOrCreatePath creates every component of path; "" and "." give nil.
+func getOrCreatePath(q querier, path string) (*int64, error) {
 	if path == "" || path == "." {
 		return nil, nil
 	}
 	var parent *int64
 	for _, part := range PathParts(path) {
-		id, err := GetOrCreateDir(q, parent, part)
+		id, err := getOrCreateDir(q, parent, part)
 		if err != nil {
 			return nil, err
 		}
@@ -42,9 +42,25 @@ func GetOrCreatePath(q Querier, path string) (*int64, error) {
 	return parent, nil
 }
 
-// DirByPath resolves path to a dir id without creating anything. found is false
+// dirID is dirByPath for a dir that must exist: found is false for a missing path, the virtual
+// root ("" or ".") and anything else without a row.
+func (d *DB) dirID(path string) (id int64, found bool, err error) {
+	p, found, err := dirByPath(d.sql, path)
+	if err != nil || !found || p == nil {
+		return 0, false, err
+	}
+	return *p, true, nil
+}
+
+// IsDir reports whether path is a directory the index holds.
+func (d *DB) IsDir(path string) (bool, error) {
+	_, found, err := d.dirID(path)
+	return found, err
+}
+
+// dirByPath resolves path to a dir id without creating anything. found is false
 // for a missing path and for "" / "." (the virtual root); callers tell them apart.
-func DirByPath(q Querier, path string) (id *int64, found bool, err error) {
+func dirByPath(q querier, path string) (id *int64, found bool, err error) {
 	if path == "" || path == "." {
 		return nil, false, nil
 	}
@@ -63,8 +79,8 @@ func DirByPath(q Querier, path string) (id *int64, found bool, err error) {
 	return parent, true, nil
 }
 
-// BuildDirPath rebuilds a dir's path from its ancestors; nil gives "".
-func BuildDirPath(q Querier, id *int64) (string, error) {
+// buildDirPath rebuilds a dir's path from its ancestors; nil gives "".
+func buildDirPath(q querier, id *int64) (string, error) {
 	if id == nil {
 		return "", nil
 	}
@@ -92,9 +108,9 @@ func BuildDirPath(q Querier, id *int64) (string, error) {
 	return JoinParts(parts), nil
 }
 
-// BuildFilePath is dir path + "/" + filename, or the bare filename at the virtual root.
-func BuildFilePath(q Querier, dirID *int64, filename string) (string, error) {
-	dir, err := BuildDirPath(q, dirID)
+// buildFilePath is dir path + "/" + filename, or the bare filename at the virtual root.
+func buildFilePath(q querier, dirID *int64, filename string) (string, error) {
+	dir, err := buildDirPath(q, dirID)
 	if err != nil || dir == "" {
 		return filename, err
 	}
@@ -105,7 +121,7 @@ func BuildFilePath(q Querier, dirID *int64, filename string) (string, error) {
 // costs one query per distinct dir, not one per ancestor per dir.
 type dirPaths map[int64]string
 
-func (m dirPaths) dir(q Querier, id int64) (string, error) {
+func (m dirPaths) dir(q querier, id int64) (string, error) {
 	if p, ok := m[id]; ok {
 		return p, nil
 	}
@@ -132,7 +148,7 @@ func (m dirPaths) dir(q Querier, id int64) (string, error) {
 
 // loadAll fills m with every dir's path from one query. For listings that touch
 // a large share of the dirs, where a query per dir costs far more.
-func (m dirPaths) loadAll(q Querier) error {
+func (m dirPaths) loadAll(q querier) error {
 	rows, err := q.Query("SELECT id, parent_id, name FROM dir")
 	if err != nil {
 		return err
@@ -184,7 +200,7 @@ var preloadDirs = 10000
 
 // preload fills m with loadAll when dirs (a listing's dir id per row) spans many
 // dirs; otherwise lookups stay lazy, so a small listing doesn't pay for a large table.
-func (m dirPaths) preload(q Querier, dirs []int64) error {
+func (m dirPaths) preload(q querier, dirs []int64) error {
 	seen := map[int64]bool{}
 	for _, id := range dirs {
 		if seen[id] = true; len(seen) >= preloadDirs {
@@ -194,8 +210,8 @@ func (m dirPaths) preload(q Querier, dirs []int64) error {
 	return nil
 }
 
-// file is BuildFilePath for a dir that exists (never the virtual root).
-func (m dirPaths) file(q Querier, dir int64, name string) (string, error) {
+// file is buildFilePath for a dir that exists (never the virtual root).
+func (m dirPaths) file(q querier, dir int64, name string) (string, error) {
 	p, err := m.dir(q, dir)
 	if err != nil {
 		return "", err
@@ -203,8 +219,8 @@ func (m dirPaths) file(q Querier, dir int64, name string) (string, error) {
 	return JoinParts([]string{p, name}), nil
 }
 
-// TreeIDs returns id and all its descendants, in CTE order; nil gives none.
-func TreeIDs(q Querier, id *int64, includeSelf bool) ([]int64, error) {
+// treeIDs returns id and all its descendants, in CTE order; nil gives none.
+func treeIDs(q querier, id *int64, includeSelf bool) ([]int64, error) {
 	if id == nil {
 		return nil, nil
 	}
@@ -233,8 +249,8 @@ SELECT id FROM dir_tree`, *id)
 	return ids, rows.Err()
 }
 
-// InList renders "?,?,?" and the args for an IN clause.
-func InList(ids []int64) (string, []any) {
+// inList renders "?,?,?" and the args for an IN clause.
+func inList(ids []int64) (string, []any) {
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
@@ -249,7 +265,7 @@ func (d *DB) RecordDirs(paths []string) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -260,17 +276,17 @@ func (d *DB) RecordDirs(paths []string) error {
 	return tx.Commit()
 }
 
-func recordDirs(tx Querier, paths []string) error {
+func recordDirs(tx querier, paths []string) error {
 	var err error
 	ids := make(map[string]int64, len(paths))
 	for _, p := range paths {
 		var id int64
 		if parent, ok := ids[filepath.Dir(p)]; ok && filepath.Dir(p) != p {
-			if id, err = GetOrCreateDir(tx, &parent, filepath.Base(p)); err != nil {
+			if id, err = getOrCreateDir(tx, &parent, filepath.Base(p)); err != nil {
 				return err
 			}
 		} else {
-			ptr, err := GetOrCreatePath(tx, p)
+			ptr, err := getOrCreatePath(tx, p)
 			if err != nil {
 				return err
 			}
@@ -290,7 +306,7 @@ func recordDirs(tx Querier, paths []string) error {
 // (keepDirPrints, logged to log, which may be nil). Instances go first and
 // explicitly so their FTS triggers run; subdirs and dir_tag rows go by ON DELETE
 // CASCADE.
-func deleteTree(q Querier, id int64, path string, log func(string)) (files, dirs, unhashed int64, err error) {
+func deleteTree(q querier, id int64, path string, log func(string)) (files, dirs, unhashed int64, err error) {
 	if err := q.QueryRow(treeCTE+"SELECT COUNT(*) FROM dir_tree", id).Scan(&dirs); err != nil || dirs == 0 {
 		return 0, 0, 0, err
 	}

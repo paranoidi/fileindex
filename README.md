@@ -38,6 +38,10 @@ A file's tags belong to its content: every copy has them, and moving, renaming o
 
 `~/.config/fileindex/config.ini`, created on first run. Controls which files to scan (default `*`, i.e. all; narrow with e.g. `*.jpg,*.mkv`), excluded dirs/files, worker count and database path (default `~/.local/share/fileindex/index.sqlite`). Any option can be overridden with `FILEINDEX_<SECTION>_<OPTION>`.
 
+## Use as a library
+
+`db`, `scan` and `config` are importable. `db.DB` keeps its SQLite pool private and exports no `database/sql` type: everything a program needs (listings, name search with `Search`, duplicates scoped to paths, tag matches, disk-usage totals) is a method that takes paths, so a schema change never breaks a caller at runtime. A missing query becomes a method here, not SQL in the caller. Tests of a consumer seed an index with the `indextest` package. See [ADR 0005](docs/adr/0005-db-pool-is-private.md).
+
 ## Development
 
 ```sh

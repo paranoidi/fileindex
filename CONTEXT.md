@@ -44,3 +44,9 @@ Instances with the same size and Sample, at least one of them only fast-hashed, 
 - An **Instance** lives in exactly one **Dir**
 - A **Dir** has zero or one parent **Dir**
 - A **Tag** attaches to the content of a **File** and to **Dirs**, so every **Instance** of a **File** has its **Tags**
+
+## API boundary
+
+Other programs (paras-commander) use fileindex as a library, through `db`, `scan` and `config`. The connection pool of `db.DB` is private and no `database/sql` type is exported, so a consumer runs no SQL and knows nothing of the schema (ADR 0005). Per-dir methods take a **path**; a dir id appears only as an opaque `db.DirID` in `TagMatches`. A path the index lacks answers empty, and `IsDir` tells it from an empty Dir.
+
+**indextest** is the public package that seeds and inspects an index from tests (`New`, `AddFile`, `AddUnhashed`, `AddTag`, `MarkUnhashed`, `SetSchemaVersion`, `FailOn`, `IsHashed`), so a consumer's tests need no SQL either.

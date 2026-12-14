@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"database/sql"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -128,7 +127,7 @@ func readImportCSV(path string) (rows []db.ImportRow, errs []string, err error) 
 		var e string
 		if m := get("mtime"); m != "" {
 			if t, merr := time.Parse(time.RFC3339Nano, m); merr == nil {
-				row.Mtime = sql.NullInt64{Int64: db.MtimeNanos(t), Valid: true}
+				row.Mtime = t
 			} else {
 				e = "Invalid mtime format: " + m
 			}

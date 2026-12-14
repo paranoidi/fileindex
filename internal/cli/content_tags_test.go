@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/paranoidi/fileindex/db"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 // tagged lists what find-tagged reports for tag under tree (files, then dirs).
@@ -99,12 +100,12 @@ func TestTagSurvivesMovePruneScan(t *testing.T) {
 	mustRename(t, file, moved)
 	h.mustRun("prune", tree)
 	var gone *string
-	if err := d.QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone == nil {
+	if err := dbaccess.SQL(d).QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone == nil {
 		t.Errorf("gone_at while no File has the content = %v, %v", gone, err)
 	}
 	h.mustRun("scan", tree)
 	wantTagged(t, h, tree, "amber", moved)
-	if err := d.QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone != nil {
+	if err := dbaccess.SQL(d).QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone != nil {
 		t.Errorf("gone_at once the content is back = %v, %v", gone, err)
 	}
 }
@@ -352,7 +353,7 @@ func TestGoneAtFollowsEveryDeleteSite(t *testing.T) {
 	gone := func(t *testing.T, d *db.DB) bool {
 		t.Helper()
 		var at *string
-		if err := d.QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&at); err != nil {
+		if err := dbaccess.SQL(d).QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&at); err != nil {
 			t.Fatal(err)
 		}
 		return at != nil

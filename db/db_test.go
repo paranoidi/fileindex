@@ -19,7 +19,8 @@ import (
 	"time"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 func TestPathParts(t *testing.T) {
@@ -106,7 +107,7 @@ func TestResolve(t *testing.T) {
 }
 
 func TestInitSchema(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	var n int
 	d.QueryRow("SELECT COUNT(*) FROM sqlite_master").Scan(&n)
 	if n != 37 { // 12 tables + 7 indexes + 6 autoindexes + 2 FTS tables, their 7 shadow tables, 3 triggers
@@ -124,7 +125,7 @@ func TestInitSchema(t *testing.T) {
 
 func TestOpenKeepsJournalMode(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "x.db")
-	dbtest.Init(t, p).Close()
+	indextest.Init(t, p).Close()
 	// a fresh handle: WAL cannot be left while another connection is open
 	d, err := db.Open(p)
 	if err != nil {
@@ -165,7 +166,7 @@ func TestRequireSchema(t *testing.T) {
 }
 
 func TestDirs(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	photos, err := db.GetOrCreateDir(d, nil, "photos")
 	if err != nil {
 		t.Fatal(err)
@@ -221,9 +222,9 @@ func TestDirs(t *testing.T) {
 }
 
 func TestDeleteOrphanedFiles(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/keep/x.jpg", "x")
-	gone := dbtest.AddFile(t, d, "/m/gone/y.jpg", "y")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/keep/x.jpg", "x")
+	gone := indextest.AddFile(t, d, "/m/gone/y.jpg", "y")
 	d.Exec("DELETE FROM instance WHERE id = ?", gone)
 	n, err := d.DeleteOrphanedFiles()
 	if err != nil || n != 1 {
@@ -235,7 +236,7 @@ func TestDeleteOrphanedFiles(t *testing.T) {
 }
 
 func TestRecordDirs(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	if err := d.RecordDirs([]string{"/m", "/m/empty", "/m/empty/deeper", "/other/x"}); err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +256,8 @@ func TestRecordDirs(t *testing.T) {
 }
 
 func TestForeignKeysOn(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/x.jpg", "x")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/x.jpg", "x")
 	if _, err := d.Exec("DELETE FROM dir"); err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +313,7 @@ func localZone(t *testing.T, name string) *time.Location {
 // must still be recognised as the recorded mtime.
 func TestSameMtimeAcrossDSTFallBack(t *testing.T) {
 	loc := localZone(t, "Europe/Helsinki")
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	first := time.Date(2026, 10, 25, 0, 30, 0, 123456789, time.UTC) // 03:30 EEST
 	second := first.Add(time.Hour)                                  // 03:30 EET
 	if first.In(loc).Format("15:04") != second.In(loc).Format("15:04") {
@@ -334,8 +335,7 @@ func TestSameMtimeAcrossDSTFallBack(t *testing.T) {
 	if rec["first"].Same(1, second) || rec["first"].Same(1, first.Add(time.Nanosecond)) || rec["first"].Same(2, first) {
 		t.Error("Same is too lenient")
 	}
-	dir, _, _ := db.DirByPath(d, "/m")
-	files, _, err := d.ListDir(*dir)
+	files, _, err := d.ListDir("/m")
 	if err != nil || len(files) != 2 || !files[0].Mtime.Equal(first) || !files[1].Mtime.Equal(second) {
 		t.Errorf("ListDir = %+v, %v", files, err)
 	}
@@ -345,11 +345,11 @@ func TestSameMtimeAcrossDSTFallBack(t *testing.T) {
 // nanoseconds, and leaves NULL and unparseable ones NULL.
 func TestMigrateV14(t *testing.T) {
 	loc := localZone(t, "Europe/Helsinki")
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	for _, n := range []string{"whole", "micro", "null", "junk"} {
-		dbtest.AddFile(t, d, "/m/"+n, n)
+		indextest.AddFile(t, d, "/m/"+n, n)
 	}
-	dbtest.Exec(t, d, dbtest.MtimeV14,
+	dbaccess.Exec(t, d, dbaccess.MtimeV14,
 		"UPDATE instance SET mtime = '2024-01-02 03:04:05' WHERE filename = 'whole'",
 		"UPDATE instance SET mtime = '2025-10-30 22:34:21.081075' WHERE filename = 'micro'",
 		"UPDATE instance SET mtime = 'not a time' WHERE filename = 'junk'")
@@ -406,7 +406,7 @@ func TestPruneDirBatches(t *testing.T) {
 	}
 	prune := func(batch int64) result {
 		*db.PruneBatch = batch
-		d := dbtest.New(t)
+		d := indextest.New(t)
 		root := t.TempDir()
 		for _, p := range []string{"keep.jpg", "gone1.jpg", "gone2.jpg", "sub/x.jpg", "sub/deep/y.jpg", "empty/z.jpg"} {
 			full := filepath.Join(root, p)
@@ -416,20 +416,17 @@ func TestPruneDirBatches(t *testing.T) {
 			if err := os.WriteFile(full, []byte(p), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			dbtest.AddFile(t, d, full, p)
+			indextest.AddFile(t, d, full, p)
 		}
 		for _, p := range []string{"gone1.jpg", "gone2.jpg", "sub", "empty/z.jpg"} {
 			if err := os.RemoveAll(filepath.Join(root, p)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		id, _, err := db.DirByPath(d, root)
-		if err != nil {
-			t.Fatal(err)
-		}
 		var out strings.Builder
 		var r result
-		if r.files, r.dirs, err = d.PruneDir(context.Background(), root, *id, nil, logTo(&out), nil); err != nil {
+		var err error
+		if r.files, r.dirs, err = d.PruneDir(context.Background(), root, nil, logTo(&out), nil); err != nil {
 			t.Fatal(err)
 		}
 		r.out = strings.ReplaceAll(out.String(), root, "ROOT")
@@ -449,7 +446,7 @@ func TestPruneDirBatches(t *testing.T) {
 // Prune trusts one ReadDir per dir; symlinked dirs, dirs replaced by files and
 // unlistable dirs must behave as they did with a stat per record.
 func TestPruneDirListing(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root := t.TempDir()
 	add := func(p string) string {
 		full := filepath.Join(root, p)
@@ -459,7 +456,7 @@ func TestPruneDirListing(t *testing.T) {
 		if err := os.WriteFile(full, []byte(p), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		dbtest.AddFile(t, d, full, p)
+		indextest.AddFile(t, d, full, p)
 		return full
 	}
 	add("keep.jpg")
@@ -480,10 +477,8 @@ func TestPruneDirListing(t *testing.T) {
 	must(os.Remove(filepath.Join(root, "real", "gone 1.jpg")))
 	must(os.Remove(filepath.Join(root, "real", "gone 2.jpg")))
 
-	id, _, err := db.DirByPath(d, root)
-	must(err)
 	var out strings.Builder
-	files, dirs, err := d.PruneDir(context.Background(), root, *id, nil, logTo(&out), nil)
+	files, dirs, err := d.PruneDir(context.Background(), root, nil, logTo(&out), nil)
 	must(err)
 	if files != 3 || dirs != 1 || !strings.Contains(out.String(), "nowfile") ||
 		!strings.Contains(out.String(), "gone 1.jpg") || !strings.Contains(out.String(), "gone 2.jpg") {
@@ -497,7 +492,7 @@ func TestPruneDirListing(t *testing.T) {
 	locked := filepath.Dir(add("locked/c.jpg"))
 	must(os.Chmod(locked, 0))
 	defer os.Chmod(locked, 0o755)
-	if _, _, err := d.PruneDir(context.Background(), root, *id, nil, logTo(&out), nil); err == nil {
+	if _, _, err := d.PruneDir(context.Background(), root, nil, logTo(&out), nil); err == nil {
 		t.Error("unreadable dir: want error, as with per-file stat")
 	}
 }
@@ -529,12 +524,11 @@ func pathsOf(t *testing.T) func([]db.Found, error) string {
 
 func TestFTSStaysInSync(t *testing.T) {
 	paths := pathsOf(t)
-	d := dbtest.New(t)
-	root, _ := db.GetOrCreatePath(d, "/m")
-	a := dbtest.AddFile(t, d, "/m/holiday_beach.jpg", "a")
-	dbtest.AddFile(t, d, "/m/sub/Holiday-Snow.png", "b")
+	d := indextest.New(t)
+	a := indextest.AddFile(t, d, "/m/holiday_beach.jpg", "a")
+	indextest.AddFile(t, d, "/m/sub/Holiday-Snow.png", "b")
 	ftsIntegrity(t, d, "insert")
-	if got := paths(d.FindByWords("holiday", *root)); got != "/m/sub/Holiday-Snow.png /m/holiday_beach.jpg" {
+	if got := paths(d.FindByWords("holiday", "/m")); got != "/m/sub/Holiday-Snow.png /m/holiday_beach.jpg" {
 		t.Errorf("words: %q", got)
 	}
 
@@ -542,10 +536,10 @@ func TestFTSStaysInSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	ftsIntegrity(t, d, "rename")
-	if got := paths(d.FindByWords("holiday", *root)); got != "/m/sub/Holiday-Snow.png" {
+	if got := paths(d.FindByWords("holiday", "/m")); got != "/m/sub/Holiday-Snow.png" {
 		t.Errorf("words after rename: %q", got)
 	}
-	if got := paths(d.FindByName("*trip*", *root, true, false)); got != "/m/winter_trip.jpg" {
+	if got := paths(d.FindByName("*trip*", "/m", true, false)); got != "/m/winter_trip.jpg" {
 		t.Errorf("trigram after rename: %q", got)
 	}
 
@@ -553,20 +547,19 @@ func TestFTSStaysInSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	ftsIntegrity(t, d, "cascade delete")
-	if got := paths(d.FindByWords("snow", *root)); got != "" {
+	if got := paths(d.FindByWords("snow", "/m")); got != "" {
 		t.Errorf("words after delete: %q", got)
 	}
 }
 
 func TestMigrateV6(t *testing.T) {
 	paths := pathsOf(t)
-	d := dbtest.New(t)
-	root, _ := db.GetOrCreatePath(d, "/m")
-	dbtest.AddFile(t, d, "/m/old_photo.jpg", "a")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/old_photo.jpg", "a")
 	// turn it back into a v6 DB: no FTS objects, version 6
-	dbtest.Exec(t, d,
+	dbaccess.Exec(t, d,
 		"DROP TRIGGER instance_fts_ai", "DROP TRIGGER instance_fts_ad", "DROP TRIGGER instance_fts_au",
-		dbtest.FileTagsV10,
+		dbaccess.FileTagsV10,
 		"DROP TABLE instance_trigram", "DROP TABLE instance_words",
 		"DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (6)",
 	)
@@ -585,13 +578,13 @@ func TestMigrateV6(t *testing.T) {
 		t.Errorf("RequireSchema after migration: %v", err)
 	}
 	ftsIntegrity(t, d, "migration")
-	if got := paths(d.FindByWords("photo", *root)); got != "/m/old_photo.jpg" {
+	if got := paths(d.FindByWords("photo", "/m")); got != "/m/old_photo.jpg" {
 		t.Errorf("words after migration: %q", got)
 	}
-	if got := paths(d.FindByName("old*", *root, true, false)); got != "/m/old_photo.jpg" {
+	if got := paths(d.FindByName("old*", "/m", true, false)); got != "/m/old_photo.jpg" {
 		t.Errorf("find after migration: %q", got)
 	}
-	dbtest.AddFile(t, d, "/m/new_photo.jpg", "b")
+	indextest.AddFile(t, d, "/m/new_photo.jpg", "b")
 	ftsIntegrity(t, d, "insert after migration")
 }
 
@@ -601,21 +594,21 @@ func logTo(b *strings.Builder) func(string) {
 }
 
 func TestFileInfoMtime(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/garden/lantern.jpg", "lantern")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/garden/lantern.jpg", "lantern")
 	r, found, err := d.FileInfo("/m/garden/lantern.jpg")
-	if err != nil || !found || !r.Mtime.Equal(dbtest.Mtime) || r.Size != 7 {
+	if err != nil || !found || !r.Mtime.Equal(indextest.Mtime) || r.Size != 7 {
 		t.Errorf("FileInfo = %+v, %v, %v", r, found, err)
 	}
 }
 
 func TestRemoveInstance(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/river/pebble.jpg", "pebble")
-	dbtest.AddFile(t, d, "/m/river/bank/willow.jpg", "willow")
-	dbtest.AddFile(t, d, "/m/meadow/clover.jpg", "clover")
-	dbtest.AddFile(t, d, "/m/meadow/clover-copy.jpg", "clover") // same file row
-	dbtest.AddFile(t, d, "/m/hill/top/cloud.jpg", "cloud")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/river/pebble.jpg", "pebble")
+	indextest.AddFile(t, d, "/m/river/bank/willow.jpg", "willow")
+	indextest.AddFile(t, d, "/m/meadow/clover.jpg", "clover")
+	indextest.AddFile(t, d, "/m/meadow/clover-copy.jpg", "clover") // same file row
+	indextest.AddFile(t, d, "/m/hill/top/cloud.jpg", "cloud")
 
 	count := func(table string) (n int) {
 		d.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n)
@@ -663,7 +656,7 @@ func TestRemoveInstance(t *testing.T) {
 // twice in a batch, and the FTS indexes must come out as with per-row inserts.
 func TestCommitScanBatch(t *testing.T) {
 	paths := pathsOf(t)
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	f := func(dir, name, hash string) db.ScannedFile {
 		return db.ScannedFile{Dir: dir, Name: name, Size: 1, Mtime: time.Unix(1700000000, 0),
 			MD5: hash[:4], SHA256: hash, Sample: hash}
@@ -678,8 +671,7 @@ func TestCommitScanBatch(t *testing.T) {
 		t.Fatalf("second batch: %+v, %v", res, err)
 	}
 	ftsIntegrity(t, d, "scan batches")
-	root, _, _ := db.DirByPath(d, "/m")
-	if got := paths(d.FindByWords("holiday OR snow", *root)); got != "/m/holiday_beach.jpg /m/sub/snow day.png" {
+	if got := paths(d.FindByWords("holiday OR snow", "/m")); got != "/m/holiday_beach.jpg /m/sub/snow day.png" {
 		t.Errorf("words: %q", got)
 	}
 	var sha string
@@ -689,11 +681,10 @@ func TestCommitScanBatch(t *testing.T) {
 }
 
 func TestFilesUnderMtime(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/lantern/wick.jpg", "w")
-	id, _, _ := db.DirByPath(d, "/m/lantern")
-	got, err := d.FilesUnder(*id, true)
-	if err != nil || len(got) != 1 || !got[0].Mtime.Equal(dbtest.Mtime) {
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/lantern/wick.jpg", "w")
+	got, err := d.FilesUnder("/m/lantern", true)
+	if err != nil || len(got) != 1 || !got[0].Mtime.Equal(indextest.Mtime) {
 		t.Fatalf("FilesUnder = %+v, %v", got, err)
 	}
 }
@@ -783,11 +774,10 @@ func TestMigrateV7(t *testing.T) {
 		t.Errorf("content_tag rows = %d, %v", tagged, err)
 	}
 	ftsIntegrity(t, d, "migration")
-	root, _, _ := db.DirByPath(d, "/orchard")
-	if got := paths(d.FindByWords("lantern", *root)); got != "/orchard/Lantern.txt" {
+	if got := paths(d.FindByWords("lantern", "/orchard")); got != "/orchard/Lantern.txt" {
 		t.Errorf("words after migration: %q", got)
 	}
-	if got := paths(d.FindByName("*eado*", *root, true, false)); got != "/orchard/meadow.txt" {
+	if got := paths(d.FindByName("*eado*", "/orchard", true, false)); got != "/orchard/meadow.txt" {
 		t.Errorf("trigram after migration: %q", got)
 	}
 	// file_id is nullable now, and the triggers survived
@@ -795,25 +785,24 @@ func TestMigrateV7(t *testing.T) {
 		t.Fatal(err)
 	}
 	ftsIntegrity(t, d, "insert after migration")
-	if got := paths(d.FindByWords("orchid", *root)); got != "/orchard/orchid.txt" {
+	if got := paths(d.FindByWords("orchid", "/orchard")); got != "/orchard/orchid.txt" {
 		t.Errorf("words after insert: %q", got)
 	}
 }
 
 // Unhashed instances are listed, never counted as duplicates, and removable.
 func TestUnhashedInstances(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/a.bin", "same")
-	dbtest.AddFile(t, d, "/m/b.bin", "same")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/a.bin", "same")
+	indextest.AddFile(t, d, "/m/b.bin", "same")
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{{Dir: "/m", Name: "c.bin", Size: 4, Mtime: time.Unix(1700000000, 0)}}, []string{"/m"}); err != nil {
 		t.Fatal(err)
 	}
-	id, _, _ := db.DirByPath(d, "/m")
-	files, _, err := d.ListDir(*id)
+	files, _, err := d.ListDir("/m")
 	if err != nil || len(files) != 3 || files[2].Name != "c.bin" || files[2].Hashed || !files[0].Hashed || files[2].Size != 4 {
 		t.Fatalf("ListDir = %+v, %v", files, err)
 	}
-	entries, err := d.FilesUnder(*id, false)
+	entries, err := d.FilesUnder("/m", false)
 	if err != nil || len(entries) != 3 || entries[2].Hashed || entries[2].Content != "" {
 		t.Fatalf("FilesUnder = %+v, %v", entries, err)
 	}
@@ -852,8 +841,8 @@ func addFast(t *testing.T, d *db.DB, dir, name string, size int64, head string) 
 }
 
 func TestMigrateV8(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.Exec(t, d, dbtest.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)")
+	d := indextest.New(t)
+	dbaccess.Exec(t, d, dbaccess.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)")
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Errorf("RequireSchema on v8: %v", err)
 	}
@@ -872,7 +861,7 @@ func TestMigrateV8(t *testing.T) {
 }
 
 func TestFastHashLifecycle(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	addFast(t, d, "/m", "a", 9000, "h")
 	files, err := d.DirFiles("/m")
 	if r := files["a"]; err != nil || r.Hashed || !r.Fast {
@@ -907,20 +896,20 @@ func TestFastHashLifecycle(t *testing.T) {
 }
 
 func TestPotentialDuplicates(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	if groups, err := d.PotentialDuplicates(nil, false); err != nil || len(groups) != 0 {
 		t.Fatalf("empty: %+v, %v", groups, err)
 	}
-	head := func(content string) string { // what dbtest.AddFile stores in file.sha256_sample
+	head := func(content string) string { // what indextest.AddFile stores in file.sha256_sample
 		var h string
 		if err := d.QueryRow("SELECT sha256_sample FROM file WHERE filesize = ?", len(content)).Scan(&h); err != nil {
 			t.Fatal(err)
 		}
 		return h
 	}
-	dbtest.AddFile(t, d, "/h/hashed1", "aaaa")
-	dbtest.AddFile(t, d, "/h/hashed2", "aaaa") // hashed+hashed alone: confirmed, not potential
-	dbtest.AddFile(t, d, "/h/other", "bbbbbb")
+	indextest.AddFile(t, d, "/h/hashed1", "aaaa")
+	indextest.AddFile(t, d, "/h/hashed2", "aaaa") // hashed+hashed alone: confirmed, not potential
+	indextest.AddFile(t, d, "/h/other", "bbbbbb")
 	addFast(t, d, "/q", "matches-other", 6, head("bbbbbb")) // fast+hashed
 	addFast(t, d, "/q", "q1", 9000, "h1")                   // fast+fast
 	addFast(t, d, "/q/sub", "q2", 9000, "h1")
@@ -941,11 +930,7 @@ func TestPotentialDuplicates(t *testing.T) {
 		t.Errorf("fast+hashed = %+v", g)
 	}
 
-	sub, _, _ := db.DirByPath(d, "/q/sub")
-	subTree, err := db.TreeIDs(d, sub, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	subTree := []string{"/q/sub"}
 	if groups, err := d.PotentialDuplicates(subTree, false); err != nil || len(groups) != 1 || len(groups[0].Locations) != 2 {
 		t.Errorf("filter = %+v, %v", groups, err)
 	}
@@ -965,7 +950,7 @@ func TestPotentialDuplicates(t *testing.T) {
 }
 
 func TestDuplicatesContentKeys(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	mtime := time.Unix(1700000000, 0)
 	add := func(name, sha string, noexif *string) {
 		t.Helper()
@@ -1005,7 +990,7 @@ func TestDuplicatesContentKeys(t *testing.T) {
 
 // Duplicates must agree with grouping every instance by its content key.
 func TestDuplicatesMatchesContentGrouping(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	r := rand.New(rand.NewPCG(1, 2))
 	mtime := time.Unix(1700000000, 0)
 	var batch []db.ScannedFile
@@ -1092,7 +1077,7 @@ FROM file f JOIN instance i ON i.file_id = f.id WHERE f.filesize > 0`)
 
 // A filtered Duplicates must equal the whole-index groups kept by the same rule.
 func TestDuplicatesFilteredMatchesWholeIndex(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	mtime := time.Unix(1700000000, 0)
 	var batch []db.ScannedFile
 	add := func(dir, name, sha string, size int64, noexif string) {
@@ -1132,13 +1117,8 @@ func TestDuplicatesFilteredMatchesWholeIndex(t *testing.T) {
 		return out
 	}
 	for _, sub := range []string{"/m/in", "/m/in/sub", "/m/in2", "/m/out", "/m"} {
-		id, ok, err := db.DirByPath(d, sub)
-		if err != nil || !ok {
-			t.Fatalf("DirByPath(%s) = %v, %v", sub, ok, err)
-		}
-		ids, err := db.TreeIDs(d, id, true)
-		if err != nil {
-			t.Fatal(err)
+		if ok, err := d.IsDir(sub); err != nil || !ok {
+			t.Fatalf("IsDir(%s) = %v, %v", sub, ok, err)
 		}
 		for _, within := range []bool{false, true} {
 			var want []db.DupGroup
@@ -1153,7 +1133,7 @@ func TestDuplicatesFilteredMatchesWholeIndex(t *testing.T) {
 					want = append(want, g)
 				}
 			}
-			got, err := d.Duplicates(ids, within)
+			got, err := d.Duplicates([]string{sub}, within)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1162,16 +1142,21 @@ func TestDuplicatesFilteredMatchesWholeIndex(t *testing.T) {
 			}
 		}
 	}
-	if groups, err := d.Duplicates([]int64{}, false); err != nil || len(groups) != 0 {
-		t.Errorf("Duplicates(empty filter) = %+v, %v", groups, err)
+	for _, scope := range [][]string{{}, {"/m/absent"}} { // a scope that holds no dir has no groups
+		if groups, err := d.Duplicates(scope, false); err != nil || len(groups) != 0 {
+			t.Errorf("Duplicates(%q) = %+v, %v", scope, groups, err)
+		}
+	}
+	if whole, err := d.Duplicates([]string{"/"}, false); err != nil || len(whole) != len(all) {
+		t.Errorf(`Duplicates("/") = %d groups, %v; want the whole index's %d`, len(whole), err, len(all))
 	}
 }
 
 func TestDirListerReusesAndRefreshes(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/a/b/c/one", "1")
-	dbtest.AddFile(t, d, "/a/b/d/two", "2")
-	dbtest.AddFile(t, d, "/x/three", "3")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/a/b/c/one", "1")
+	indextest.AddFile(t, d, "/a/b/d/two", "2")
+	indextest.AddFile(t, d, "/x/three", "3")
 	l, err := d.NewDirLister()
 	if err != nil {
 		t.Fatal(err)
@@ -1199,14 +1184,14 @@ func TestDirListerReusesAndRefreshes(t *testing.T) {
 		}
 	}
 	// A dir that was missing is found once it exists: misses aren't remembered.
-	dbtest.AddFile(t, d, "/a/new/deep/four", "4")
+	indextest.AddFile(t, d, "/a/new/deep/four", "4")
 	if !has("/a/new/deep", "four") {
 		t.Error("dir created after a miss not found")
 	}
 }
 
 func TestUnhashedPages(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	var want []string
 	var files []db.DiscoveredFile
 	for i := range 25 {
@@ -1269,9 +1254,9 @@ func TestUnhashedPages(t *testing.T) {
 // A tree with more dirs or files than SQLite takes bound variables (32766) must still go.
 func TestRemoveHugeTree(t *testing.T) {
 	const dirs, files = 40000, 40000
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/keep/k", "k")
-	dbtest.AddFile(t, d, "/big/a/f", "f")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/keep/k", "k")
+	indextest.AddFile(t, d, "/big/a/f", "f")
 	id, _, err := db.DirByPath(d, "/big/a")
 	if err != nil {
 		t.Fatal(err)
@@ -1302,16 +1287,16 @@ SELECT id, ?, md5, md5, 1 FROM file WHERE md5 LIKE 'big%'`, *id); err != nil {
 
 // RemoveTree deletes the file rows only this tree used, and no others.
 func TestRemoveTreeOrphans(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/tree/only", "only")
-	dbtest.AddFile(t, d, "/m/tree/twice", "twice")
-	dbtest.AddFile(t, d, "/m/tree/sub/twice", "twice")
-	dbtest.AddFile(t, d, "/m/tree/shared", "shared")
-	dbtest.AddFile(t, d, "/m/keep/shared", "shared")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/tree/only", "only")
+	indextest.AddFile(t, d, "/m/tree/twice", "twice")
+	indextest.AddFile(t, d, "/m/tree/sub/twice", "twice")
+	indextest.AddFile(t, d, "/m/tree/shared", "shared")
+	indextest.AddFile(t, d, "/m/keep/shared", "shared")
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{{Dir: "/m/tree", Name: "unhashed", Size: 1, Mtime: time.Unix(1700000000, 0)}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	unrelated := dbtest.AddFile(t, d, "/m/keep/orphan", "orphan")
+	unrelated := indextest.AddFile(t, d, "/m/keep/orphan", "orphan")
 	if _, err := d.Exec("DELETE FROM instance WHERE id = ?", unrelated); err != nil {
 		t.Fatal(err)
 	}
@@ -1330,8 +1315,8 @@ func TestRemoveTreeOrphans(t *testing.T) {
 }
 
 func TestRemoveTreeNoInstances(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/x", "x")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/x", "x")
 	if err := d.RecordDirs([]string{"/m/a/b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1346,24 +1331,20 @@ func TestRemoveTreeNoInstances(t *testing.T) {
 
 // Listings build the same paths lazily and from the whole dir table.
 func TestListingsPreloadedPaths(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/a/report.txt", "1")
-	dbtest.AddFile(t, d, "/m/b/c/report.txt", "2")
-	root, _, err := db.DirByPath(d, "/m")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/a/report.txt", "1")
+	indextest.AddFile(t, d, "/m/b/c/report.txt", "2")
 	list := func() []string {
 		t.Helper()
 		var out []string
-		found, err := d.FindByName("*report*", *root, true, true)
+		found, err := d.FindByName("*report*", "/m", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, f := range found {
 			out = append(out, f.Path)
 		}
-		entries, err := d.FilesUnder(*root, true)
+		entries, err := d.FilesUnder("/m", true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1402,11 +1383,11 @@ func indexNames(t *testing.T, d *db.DB) []string {
 
 // An upgraded v9 DB ends up with the same indexes as a new one, and keeps its data.
 func TestUpgradeV9DropsRedundantIndexes(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	fresh := indexNames(t, d)
-	dbtest.AddFile(t, d, "/m/a.txt", "a")
+	indextest.AddFile(t, d, "/m/a.txt", "a")
 	for _, q := range []string{
-		dbtest.FileTagsV10,
+		dbaccess.FileTagsV10,
 		"CREATE INDEX idx_instance_dir_id ON instance(dir_id)",
 		"CREATE INDEX idx_instance_filename ON instance(filename)",
 		"CREATE INDEX idx_instance_filename_lower ON instance(filename_lower)",
@@ -1445,15 +1426,15 @@ func TestUpgradeV9DropsRedundantIndexes(t *testing.T) {
 // A v10 DB's file tags move to content; what has no content yet stays pending, and a
 // tag on an empty file goes, its path printed.
 func TestMigrateV10(t *testing.T) {
-	d := dbtest.New(t)
-	tagged := dbtest.AddFile(t, d, "/m/tagged.txt", "harbor")
-	dbtest.AddFile(t, d, "/m/copy.txt", "harbor")
-	alone := dbtest.AddFile(t, d, "/m/alone.txt", "meadow")
-	unhashed := dbtest.AddFile(t, d, "/m/unhashed.txt", "clover")
-	empty := dbtest.AddFile(t, d, "/m/empty", "")
-	emptyUnhashed := dbtest.AddFile(t, d, "/m/empty-unhashed", "")
+	d := indextest.New(t)
+	tagged := indextest.AddFile(t, d, "/m/tagged.txt", "harbor")
+	indextest.AddFile(t, d, "/m/copy.txt", "harbor")
+	alone := indextest.AddFile(t, d, "/m/alone.txt", "meadow")
+	unhashed := indextest.AddFile(t, d, "/m/unhashed.txt", "clover")
+	empty := indextest.AddFile(t, d, "/m/empty", "")
+	emptyUnhashed := indextest.AddFile(t, d, "/m/empty-unhashed", "")
 	dir, _, _ := db.DirByPath(d, "/m")
-	stmts := []string{dbtest.FileTagsV10,
+	stmts := []string{dbaccess.FileTagsV10,
 		"DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (10)",
 		"INSERT INTO tag (id, name) VALUES (1, 'amber'), (2, 'velvet')",
 		fmt.Sprintf("UPDATE instance SET file_id = NULL WHERE id IN (%d, %d)", unhashed, emptyUnhashed),
@@ -1513,7 +1494,7 @@ func TestMigrateV10(t *testing.T) {
 		t.Errorf("dir tags %v, %v", subdirs, err)
 	}
 	// an upgraded DB ends up with the same objects as a new one
-	if got, want := schemaObjects(t, d), schemaObjects(t, dbtest.New(t)); !slices.Equal(got, want) {
+	if got, want := schemaObjects(t, d), schemaObjects(t, indextest.New(t)); !slices.Equal(got, want) {
 		t.Errorf("objects:\n got %v\nwant %v", got, want)
 	}
 }
@@ -1538,8 +1519,8 @@ func schemaObjects(t *testing.T, d *db.DB) []string {
 
 // RemoveInstance is API only (paras-commander's delete); the CLI removes dir trees.
 func TestRemoveInstanceKeepsContentTag(t *testing.T) {
-	d := dbtest.New(t)
-	id := dbtest.AddFile(t, d, "/m/a.txt", "harbor")
+	d := indextest.New(t)
+	id := indextest.AddFile(t, d, "/m/a.txt", "harbor")
 	if _, err := d.AddTags(db.TagTarget{Instances: []int64{id}}, []string{"amber"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1566,10 +1547,10 @@ func TestRemoveInstanceKeepsContentTag(t *testing.T) {
 // A v11 DB's first-8-KB hashes are not samples: the columns take the sample name
 // and lose every value, and sample_tag appears.
 func TestMigrateV11(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/harbor.txt", "harbor")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/harbor.txt", "harbor")
 	addFast(t, d, "/m", "meadow", 9000, "h")
-	dbtest.Exec(t, d, dbtest.SampleV11)
+	dbaccess.Exec(t, d, dbaccess.SampleV11)
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Fatalf("RequireSchema = %v", err)
 	}
@@ -1585,15 +1566,15 @@ func TestMigrateV11(t *testing.T) {
 + (SELECT COUNT(*) FROM sample_tag)`).Scan(&left); err != nil || left != 0 {
 		t.Errorf("samples left = %d, %v", left, err)
 	}
-	fresh := dbtest.New(t)
+	fresh := indextest.New(t)
 	if got, want := indexNames(t, d), indexNames(t, fresh); !slices.Equal(got, want) {
 		t.Errorf("indexes = %v, want %v", got, want)
 	}
 }
 
 func TestUnsampledInstances(t *testing.T) {
-	d := dbtest.New(t)
-	hashed := dbtest.AddFile(t, d, "/m/harbor.txt", "harbor")
+	d := indextest.New(t)
+	hashed := indextest.AddFile(t, d, "/m/harbor.txt", "harbor")
 	addFast(t, d, "/m", "sampled", 30000, "h")
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{
 		{Dir: "/m", Name: "bare", Size: 30000, Mtime: time.Unix(1700000000, 0)},
@@ -1601,8 +1582,7 @@ func TestUnsampledInstances(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	dir, _, _ := db.DirByPath(d, "/m")
-	target, err := d.TreeTarget(*dir)
+	target, err := d.TreeTarget("/m")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1616,9 +1596,9 @@ func TestUnsampledInstances(t *testing.T) {
 
 // A v12 DB gains the directory print tables.
 func TestMigrateV12(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/harbor.txt", "harbor")
-	dbtest.Exec(t, d, dbtest.PrintV12)
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/harbor.txt", "harbor")
+	dbaccess.Exec(t, d, dbaccess.PrintV12)
 	var out strings.Builder
 	if err := d.Upgrade(&out); err != nil || !strings.Contains(out.String(), "schema v13") || !strings.Contains(out.String(), "schema v14") || strings.Contains(out.String(), "schema v12") {
 		t.Fatalf("Upgrade: %v, %q", err, out.String())
@@ -1635,8 +1615,8 @@ func TestMigrateV12(t *testing.T) {
 
 // A v13 DB gains the unhashed counts, counted from its instances.
 func TestMigrateV13(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/a/harbor.txt", "harbor")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/a/harbor.txt", "harbor")
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{
 		{Dir: "/m/a/b", Name: "meadow", Size: 3, Mtime: time.Unix(1700000000, 0)},
 		{Dir: "/m/c", Name: "orchard", Size: 3, Mtime: time.Unix(1700000000, 0)},
@@ -1644,7 +1624,7 @@ func TestMigrateV13(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	dbtest.Exec(t, d, dbtest.UnhashedV13)
+	dbaccess.Exec(t, d, dbaccess.UnhashedV13)
 	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
 		t.Fatalf("RequireSchema = %v", err)
 	}
@@ -1670,7 +1650,7 @@ func dbHasTable(d *db.DB, name string) (bool, error) {
 // A write transaction that reads before it writes waits for another writer's commit
 // instead of failing with "database is locked" on a stale snapshot.
 func TestBeginWaitsForConcurrentWriter(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	scan, err := d.Begin()
 	if err != nil {
 		t.Fatal(err)

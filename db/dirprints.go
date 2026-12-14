@@ -50,7 +50,7 @@ type dirPrint struct {
 
 // printEntries returns the printFiles largest non-empty files under dir, with
 // their path under it and their full hash and sample ("" when absent).
-func printEntries(q Querier, dir int64) ([]printEntry, int64, error) {
+func printEntries(q querier, dir int64) ([]printEntry, int64, error) {
 	rows, err := q.Query(relTreeCTE+`SELECT t.rel || i.filename, i.size, COALESCE(f.sha256, ''),
 COALESCE(f.sha256_sample, i.sha256_sample, '') FROM t CROSS JOIN instance i ON i.dir_id = t.id
 LEFT JOIN file f ON f.id = i.file_id WHERE i.size > 0 ORDER BY i.size DESC, 1 LIMIT ?`, dir, printFiles)
@@ -73,7 +73,7 @@ LEFT JOIN file f ON f.id = i.file_id WHERE i.size > 0 ORDER BY i.size DESC, 1 LI
 
 // livePrint builds the print of an indexed Dir: totals over its subtree, its tags
 // and its entries.
-func livePrint(q Querier, dir int64) (dirPrint, error) {
+func livePrint(q querier, dir int64) (dirPrint, error) {
 	p := dirPrint{dir: dir}
 	if err := q.QueryRow(treeCTE+`SELECT COUNT(*), COALESCE(SUM(i.size), 0) FROM dir_tree t
 CROSS JOIN instance i ON i.dir_id = t.id`, dir).Scan(&p.files, &p.bytes); err != nil {
@@ -87,7 +87,7 @@ CROSS JOIN instance i ON i.dir_id = t.id`, dir).Scan(&p.files, &p.bytes); err !=
 	return p, err
 }
 
-func (p *dirPrint) loadTags(q Querier, query string, arg int64) error {
+func (p *dirPrint) loadTags(q querier, query string, arg int64) error {
 	rows, err := q.Query(query, arg)
 	if err != nil {
 		return err
@@ -107,7 +107,7 @@ func (p *dirPrint) loadTags(q Querier, query string, arg int64) error {
 // keepDirPrints stores the print of every tagged Dir in the tree at root (path
 // its path) before the tree is deleted. log (may be nil) gets a line per tagged
 // Dir: kept, or lost when it holds no non-empty file to match by.
-func keepDirPrints(q Querier, root int64, path string, log func(string)) error {
+func keepDirPrints(q querier, root int64, path string, log func(string)) error {
 	var some bool
 	if err := q.QueryRow("SELECT EXISTS (SELECT 1 FROM dir_tag)").Scan(&some); err != nil || !some {
 		return err
@@ -155,7 +155,7 @@ func keepDirPrints(q Querier, root int64, path string, log func(string)) error {
 	return nil
 }
 
-func storePrint(q Querier, p dirPrint) error {
+func storePrint(q querier, p dirPrint) error {
 	var id int64
 	if err := q.QueryRow("INSERT INTO dir_print (files, bytes) VALUES (?, ?) RETURNING id", p.files, p.bytes).Scan(&id); err != nil {
 		return err
@@ -173,7 +173,7 @@ func storePrint(q Querier, p dirPrint) error {
 }
 
 // loadPrint reads a stored print.
-func loadPrint(q Querier, id int64) (dirPrint, error) {
+func loadPrint(q querier, id int64) (dirPrint, error) {
 	p := dirPrint{id: id}
 	if err := q.QueryRow("SELECT files, bytes FROM dir_print WHERE id = ?", id).Scan(&p.files, &p.bytes); err != nil {
 		return p, err
@@ -203,7 +203,7 @@ func loadPrint(q Querier, id int64) (dirPrint, error) {
 // that passes matches more than half of the print's top bytes by content, so
 // probing the largest entries until they hold over half of those bytes cannot
 // miss one; for a film that is one entry.
-func candidates(q Querier, p dirPrint) ([]int64, error) {
+func candidates(q querier, p dirPrint) ([]int64, error) {
 	parents := map[int64]sql.NullInt64{}
 	ancestor := func(dir int64, depth int) (int64, bool, error) {
 		for range depth {
@@ -279,7 +279,7 @@ type printMatch struct {
 // matches an unused entry by content (strong: same sha256, or same size and
 // sample) wherever it lies, else by path and size when the two have no hash kind
 // in common (weak).
-func score(q Querier, p dirPrint, cand int64) (printMatch, error) {
+func score(q querier, p dirPrint, cand int64) (printMatch, error) {
 	var m printMatch
 	ce, size, err := printEntries(q, cand)
 	if err != nil {
@@ -355,7 +355,7 @@ func (m printMatch) passes(p dirPrint) bool {
 
 // restore adds the print's tags to dir and returns the line to log (line formats
 // the tags and dir's path), "" when dir already had them all.
-func restore(q Querier, p dirPrint, dir int64, m printMatch, line func(tags, path string) string) (string, error) {
+func restore(q querier, p dirPrint, dir int64, m printMatch, line func(tags, path string) string) (string, error) {
 	added := int64(0)
 	for _, tag := range p.tags {
 		r, err := q.Exec("INSERT OR IGNORE INTO dir_tag (tag_id, dir_id) VALUES (?, ?)", tag, dir)
@@ -368,7 +368,7 @@ func restore(q Querier, p dirPrint, dir int64, m printMatch, line func(tags, pat
 	if added == 0 {
 		return "", nil
 	}
-	path, err := BuildDirPath(q, &dir)
+	path, err := buildDirPath(q, &dir)
 	if err != nil {
 		return "", err
 	}
@@ -388,10 +388,10 @@ func tagList(names []string) string {
 // the index.
 func (d *DB) ReattachDirTags() ([]string, error) {
 	var some bool
-	if err := d.QueryRow("SELECT EXISTS (SELECT 1 FROM dir_print)").Scan(&some); err != nil || !some {
+	if err := d.sql.QueryRow("SELECT EXISTS (SELECT 1 FROM dir_print)").Scan(&some); err != nil || !some {
 		return nil, err
 	}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +428,7 @@ func (d *DB) ReattachDirTags() ([]string, error) {
 
 // matchPrint restores p's tags on every candidate that passes and skip does not
 // rule out, and reports whether any passed.
-func matchPrint(q Querier, p dirPrint, skip func(dir int64) (bool, error), line func(tags, path string) string) (lines []string, matched bool, err error) {
+func matchPrint(q querier, p dirPrint, skip func(dir int64) (bool, error), line func(tags, path string) string) (lines []string, matched bool, err error) {
 	cands, err := candidates(q, p)
 	if err != nil {
 		return nil, false, err
@@ -466,7 +466,7 @@ func matchPrint(q Querier, p dirPrint, skip func(dir int64) (bool, error), line 
 // finds the new dir tagged already. Copying, not moving, keeps an unmounted disk
 // that only looks gone from costing a tag. It stats each tagged Dir.
 func (d *DB) ReattachLiveDirTags() ([]string, error) {
-	tagged, err := queryIDs(d, "SELECT DISTINCT dir_id FROM dir_tag WHERE dir_id IS NOT NULL")
+	tagged, err := queryIDs(d.sql, "SELECT DISTINCT dir_id FROM dir_tag WHERE dir_id IS NOT NULL")
 	if err != nil || len(tagged) == 0 {
 		return nil, err
 	}
@@ -477,7 +477,7 @@ func (d *DB) ReattachLiveDirTags() ([]string, error) {
 	}
 	var gone []source
 	for _, id := range tagged {
-		p, err := paths.dir(d, id)
+		p, err := paths.dir(d.sql, id)
 		if err != nil {
 			return nil, err
 		}
@@ -488,7 +488,7 @@ func (d *DB) ReattachLiveDirTags() ([]string, error) {
 	if len(gone) == 0 {
 		return nil, nil
 	}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return nil, err
 	}

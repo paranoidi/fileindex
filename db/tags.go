@@ -2,6 +2,7 @@ package db
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -26,7 +27,7 @@ func getOrCreateTag(tx *sql.Tx, name string) (int64, error) {
 }
 
 // tagIDs looks up existing tags; unknown names are left out.
-func tagIDs(q Querier, names []string) ([]int64, []string, error) {
+func tagIDs(q querier, names []string) ([]int64, []string, error) {
 	var ids []int64
 	var found []string
 	for _, n := range names {
@@ -43,9 +44,9 @@ func tagIDs(q Querier, names []string) ([]int64, []string, error) {
 	return ids, found, nil
 }
 
-func (d *DB) ids(q string, args ...any) ([]int64, error) { return queryIDs(d, q, args...) }
+func (d *DB) ids(q string, args ...any) ([]int64, error) { return queryIDs(d.sql, q, args...) }
 
-func queryIDs(q Querier, query string, args ...any) ([]int64, error) {
+func queryIDs(q querier, query string, args ...any) ([]int64, error) {
 	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -67,9 +68,18 @@ type TagTarget struct {
 	Instances, Dirs []int64
 }
 
-// TreeTarget is a dir, its descendant dirs and every instance in them.
-func (d *DB) TreeTarget(dir int64) (TagTarget, error) {
-	dirs, err := TreeIDs(d, &dir, true)
+// TreeTarget is the dir at path, its descendant dirs and every instance in
+// them; a path the index lacks gives an empty target.
+func (d *DB) TreeTarget(path string) (TagTarget, error) {
+	id, found, err := d.dirID(path)
+	if err != nil || !found {
+		return TagTarget{}, err
+	}
+	return d.treeTarget(id)
+}
+
+func (d *DB) treeTarget(dir int64) (TagTarget, error) {
+	dirs, err := treeIDs(d.sql, &dir, true)
 	if err != nil {
 		return TagTarget{}, err
 	}
@@ -83,7 +93,7 @@ func (d *DB) TreeTarget(dir int64) (TagTarget, error) {
 // holds a pending tag until its hash lands. Empty files are skipped: all of them
 // are the same content (EmptyInstances counts them).
 func (d *DB) AddTags(t TagTarget, names []string) (int, error) {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return 0, err
 	}
@@ -134,7 +144,7 @@ func (d *DB) AddTags(t TagTarget, names []string) (int, error) {
 }
 
 // instanceContent returns an instance's size and its content's sha256 (invalid while unhashed).
-func instanceContent(q Querier, id int64) (int64, sql.NullString, error) {
+func instanceContent(q querier, id int64) (int64, sql.NullString, error) {
 	var size int64
 	var sha sql.NullString
 	err := q.QueryRow("SELECT i.size, f.sha256 FROM instance i LEFT JOIN file f ON f.id = i.file_id WHERE i.id = ?", id).Scan(&size, &sha)
@@ -148,7 +158,7 @@ func (d *DB) EmptyInstances(t TagTarget) (int, error) {
 		return 0, err
 	}
 	var n int
-	err = d.QueryRow("SELECT COUNT(*) FROM instance WHERE size = 0 AND id IN (SELECT value FROM json_each(?))", string(list)).Scan(&n)
+	err = d.sql.QueryRow("SELECT COUNT(*) FROM instance WHERE size = 0 AND id IN (SELECT value FROM json_each(?))", string(list)).Scan(&n)
 	return n, err
 }
 
@@ -160,7 +170,7 @@ func (d *DB) OtherCopies(t TagTarget) (int, error) {
 		return 0, err
 	}
 	var n int
-	err = d.QueryRow(`WITH target(id) AS (SELECT value FROM json_each(?1))
+	err = d.sql.QueryRow(`WITH target(id) AS (SELECT value FROM json_each(?1))
 SELECT COUNT(*) FROM instance o WHERE o.id NOT IN (SELECT id FROM target) AND o.file_id IN
 (SELECT f.id FROM target t CROSS JOIN instance i ON i.id = t.id CROSS JOIN file f ON f.id = i.file_id WHERE f.filesize > 0)`, string(list)).Scan(&n)
 	return n, err
@@ -177,11 +187,11 @@ type Removed struct {
 // Unknown tag names are skipped. Results list dirs then the targeted files, each
 // sorted by path, tags in argument order.
 func (d *DB) RemoveTags(t TagTarget, names []string) ([]Removed, error) {
-	tags, found, err := tagIDs(d, names)
+	tags, found, err := tagIDs(d.sql, names)
 	if err != nil || len(tags) == 0 {
 		return nil, err
 	}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +272,7 @@ WHERE ct.tag_id = ` + tag + ` UNION SELECT instance_id FROM pending_tag WHERE ta
 }
 
 func (d *DB) ListTags() ([]TagCount, error) {
-	rows, err := d.Query(`SELECT t.name, (SELECT COUNT(*) FROM (` + taggedInstances("t.id") + `)),
+	rows, err := d.sql.Query(`SELECT t.name, (SELECT COUNT(*) FROM (` + taggedInstances("t.id") + `)),
 (SELECT COUNT(*) FROM dir_tag WHERE tag_id = t.id) FROM tag t ORDER BY t.name`)
 	if err != nil {
 		return nil, err
@@ -279,10 +289,28 @@ func (d *DB) ListTags() ([]TagCount, error) {
 	return out, rows.Err()
 }
 
+// TagNames lists the names of all tags, sorted; ListTags without counting what each one tags.
+func (d *DB) TagNames(ctx context.Context) ([]string, error) {
+	rows, err := d.sql.QueryContext(ctx, "SELECT name FROM tag ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
 // RenameTag renames a tag; its associations, held by id, follow. It does not merge
 // into an existing tag.
 func (d *DB) RenameTag(oldName, newName string) error {
-	ids, found, err := tagIDs(d, []string{oldName, newName})
+	ids, found, err := tagIDs(d.sql, []string{oldName, newName})
 	switch {
 	case err != nil:
 		return err
@@ -291,23 +319,23 @@ func (d *DB) RenameTag(oldName, newName string) error {
 	case slices.Contains(found, newName):
 		return fmt.Errorf("Tag already exists: %s", newName)
 	}
-	_, err = d.Exec("UPDATE tag SET name = ? WHERE id = ?", newName, ids[0])
+	_, err = d.sql.Exec("UPDATE tag SET name = ? WHERE id = ?", newName, ids[0])
 	return err
 }
 
 // DeleteTag deletes a tag and, by cascade, its associations; returns how many there were.
 func (d *DB) DeleteTag(name string) (int, error) {
 	var id int64
-	if err := d.QueryRow("SELECT id FROM tag WHERE name = ?", name).Scan(&id); err == sql.ErrNoRows {
+	if err := d.sql.QueryRow("SELECT id FROM tag WHERE name = ?", name).Scan(&id); err == sql.ErrNoRows {
 		return 0, fmt.Errorf("Tag not found: %s", name)
 	} else if err != nil {
 		return 0, err
 	}
 	var n int
-	if err := d.QueryRow("SELECT (SELECT COUNT(*) FROM ("+taggedInstances("?1")+")) + (SELECT COUNT(*) FROM dir_tag WHERE tag_id = ?1)", id).Scan(&n); err != nil {
+	if err := d.sql.QueryRow("SELECT (SELECT COUNT(*) FROM ("+taggedInstances("?1")+")) + (SELECT COUNT(*) FROM dir_tag WHERE tag_id = ?1)", id).Scan(&n); err != nil {
 		return 0, err
 	}
-	_, err := d.Exec("DELETE FROM tag WHERE id = ?", id)
+	_, err := d.sql.Exec("DELETE FROM tag WHERE id = ?", id)
 	return n, err
 }
 
@@ -318,37 +346,42 @@ func (d *DB) DeleteTag(name string) (int, error) {
 // so it must never cost a live one.
 func (d *DB) TagGC(days int) (int64, error) {
 	age := fmt.Sprintf("-%d days", days)
-	r, err := d.Exec(`DELETE FROM content_tag WHERE gone_at IS NOT NULL AND gone_at <= datetime('now', ?)
+	r, err := d.sql.Exec(`DELETE FROM content_tag WHERE gone_at IS NOT NULL AND gone_at <= datetime('now', ?)
 AND NOT EXISTS (SELECT 1 FROM file f WHERE f.sha256 = content_tag.sha256)`, age)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := r.RowsAffected()
-	if r, err = d.Exec("DELETE FROM sample_tag WHERE kept_at <= datetime('now', ?)", age); err != nil {
+	if r, err = d.sql.Exec("DELETE FROM sample_tag WHERE kept_at <= datetime('now', ?)", age); err != nil {
 		return n, err
 	}
 	m, _ := r.RowsAffected()
 	var k int64
-	if err := d.QueryRow(`SELECT COUNT(*) FROM dir_print_tag WHERE print_id IN
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM dir_print_tag WHERE print_id IN
 (SELECT id FROM dir_print WHERE kept_at <= datetime('now', ?))`, age).Scan(&k); err != nil {
 		return n + m, err
 	}
-	if _, err = d.Exec("DELETE FROM dir_print WHERE kept_at <= datetime('now', ?)", age); err != nil {
+	if _, err = d.sql.Exec("DELETE FROM dir_print WHERE kept_at <= datetime('now', ?)", age); err != nil {
 		return n + m, err
 	}
 	return n + m + k, nil
 }
 
-// FindByTags returns files directly in dir (whole tree with recursive) and dirs
+// FindByTags returns files directly in the dir at path (whole tree with recursive) and dirs
 // below it (never dir itself) that carry every named tag. Files first, then
-// dirs, each sorted by path; dirs end in "/". Duplicate names count once.
-func (d *DB) FindByTags(dir int64, names []string, recursive bool) ([]string, error) {
+// dirs, each sorted by path; dirs end in "/". Duplicate names count once. A
+// path the index lacks has no matches.
+func (d *DB) FindByTags(path string, names []string, recursive bool) ([]string, error) {
+	dir, ok, err := d.dirID(path)
+	if err != nil || !ok {
+		return nil, err
+	}
 	names = slices.Compact(slices.Sorted(slices.Values(names)))
-	tags, found, err := tagIDs(d, names)
+	tags, found, err := tagIDs(d.sql, names)
 	if err != nil || len(found) < len(names) {
 		return nil, err // an unknown tag matches nothing
 	}
-	in, args := InList(tags)
+	in, args := inList(tags)
 	need := len(tags)
 
 	instQ := "SELECT i.id, i.dir_id, i.filename FROM instance i WHERE i.dir_id = ?"
@@ -360,7 +393,7 @@ func (d *DB) FindByTags(dir int64, names []string, recursive bool) ([]string, er
 	instQ += ` AND (SELECT COUNT(*) FROM tag t WHERE t.id IN (` + in + `) AND (
 EXISTS (SELECT 1 FROM file f CROSS JOIN content_tag ct ON ct.sha256 = f.sha256 AND ct.tag_id = t.id WHERE f.id = i.file_id)
 OR EXISTS (SELECT 1 FROM pending_tag p WHERE p.instance_id = i.id AND p.tag_id = t.id))) = ?`
-	rows, err := d.Query(instQ, append(append([]any{dir}, args...), need)...)
+	rows, err := d.sql.Query(instQ, append(append([]any{dir}, args...), need)...)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +415,7 @@ OR EXISTS (SELECT 1 FROM pending_tag p WHERE p.instance_id = i.id AND p.tag_id =
 	var files []string
 	paths := dirPaths{}
 	for _, x := range insts {
-		p, err := paths.file(d, x.dir, x.name)
+		p, err := paths.file(d.sql, x.dir, x.name)
 		if err != nil {
 			return nil, err
 		}
@@ -395,11 +428,11 @@ OR EXISTS (SELECT 1 FROM pending_tag p WHERE p.instance_id = i.id AND p.tag_id =
 		return nil, err
 	}
 	var dirs []string
-	if err := paths.preload(d, dirIDs); err != nil {
+	if err := paths.preload(d.sql, dirIDs); err != nil {
 		return nil, err
 	}
 	for _, id := range dirIDs {
-		p, err := paths.dir(d, id)
+		p, err := paths.dir(d.sql, id)
 		if err != nil {
 			return nil, err
 		}
@@ -417,12 +450,12 @@ OR EXISTS (SELECT 1 FROM pending_tag p WHERE p.instance_id = i.id AND p.tag_id =
 // instead of the disk, so it works for entries gone from disk: an indexed dir
 // (with recursive, its whole tree), else an indexed instance.
 func (d *DB) IndexTagTarget(path string, recursive bool) (TagTarget, error) {
-	dir, isDir, err := DirByPath(d, path)
+	dir, isDir, err := dirByPath(d.sql, path)
 	switch {
 	case err != nil:
 		return TagTarget{}, err
 	case isDir && recursive:
-		return d.TreeTarget(*dir)
+		return d.treeTarget(*dir)
 	case isDir:
 		return TagTarget{Dirs: []int64{*dir}}, nil
 	case recursive:
@@ -451,7 +484,7 @@ JOIN tag t ON t.id = dt.tag_id WHERE d.parent_id = ? ORDER BY t.name`
 // tagsByName runs fileTags or subdirTags and groups the tags by entry name,
 // each list sorted. Names are unique per dir, so they key as well as ids.
 func (d *DB) tagsByName(query string, dir int64) (map[string][]string, error) {
-	rows, err := d.Query(query, dir)
+	rows, err := d.sql.Query(query, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +504,7 @@ func (d *DB) tagsByName(query string, dir int64) (map[string][]string, error) {
 // dir, which an index without file tags can skip.
 func (d *DB) fileTagsByName(dir int64) (map[string][]string, error) {
 	var some bool
-	if err := d.QueryRow("SELECT EXISTS (SELECT 1 FROM content_tag) OR EXISTS (SELECT 1 FROM pending_tag)").Scan(&some); err != nil {
+	if err := d.sql.QueryRow("SELECT EXISTS (SELECT 1 FROM content_tag) OR EXISTS (SELECT 1 FROM pending_tag)").Scan(&some); err != nil {
 		return nil, err
 	}
 	if !some {
@@ -486,7 +519,7 @@ func (d *DB) fileTagsByName(dir int64) (map[string][]string, error) {
 // query count doesn't grow with the number of names.
 func (d *DB) EntryTags(dir string, names []string) (map[string][]string, error) {
 	out := map[string][]string{}
-	id, found, err := DirByPath(d, dir)
+	id, found, err := dirByPath(d.sql, dir)
 	if err != nil || !found {
 		return out, err
 	}

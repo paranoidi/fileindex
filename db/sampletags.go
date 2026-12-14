@@ -19,27 +19,27 @@ WHERE i.sha256_sample IS NOT NULL AND i.size > 0`
 
 // keepPendingFiles keeps the pending tags of the named instances (names is a JSON
 // array) of dir.
-func keepPendingFiles(q Querier, dir int64, names string) error {
+func keepPendingFiles(q querier, dir int64, names string) error {
 	_, err := q.Exec(keepPendingInsert+"FROM instance i"+keepPendingWhere+
 		" AND i.dir_id = ? AND i.filename IN (SELECT value FROM json_each(?))", dir, names)
 	return err
 }
 
 // keepPendingTree keeps the pending tags of every instance under dir.
-func keepPendingTree(q Querier, dir int64) error {
+func keepPendingTree(q querier, dir int64) error {
 	_, err := q.Exec(treeCTE+keepPendingInsert+"FROM dir_tree t CROSS JOIN instance i ON i.dir_id = t.id"+keepPendingWhere, dir)
 	return err
 }
 
 // keepPendingInstance keeps the pending tags of one instance.
-func keepPendingInstance(q Querier, id int64) error {
+func keepPendingInstance(q querier, id int64) error {
 	_, err := q.Exec(keepPendingInsert+"FROM instance i"+keepPendingWhere+" AND i.id = ?", id)
 	return err
 }
 
 // anyPending reports whether any instance holds a pending tag: without one, the
 // keepPending* queries have nothing to do.
-func anyPending(q Querier) (bool, error) {
+func anyPending(q querier) (bool, error) {
 	var some bool
 	err := q.QueryRow("SELECT EXISTS (SELECT 1 FROM pending_tag)").Scan(&some)
 	return some, err
@@ -56,7 +56,7 @@ const (
 // and sample (a content tag) and to every fast-hashed instance with them (a
 // pending tag), and ends the sample tags that found one. The queries start from
 // sample_tag, which is small, so their cost does not follow the index.
-func reattachSampled(q Querier) error {
+func reattachSampled(q querier) error {
 	var some bool
 	if err := q.QueryRow("SELECT EXISTS (SELECT 1 FROM sample_tag)").Scan(&some); err != nil || !some {
 		return err
@@ -85,7 +85,7 @@ func (d *DB) UnsampledInstances(t TagTarget) (int, error) {
 		return 0, err
 	}
 	var n int
-	err = d.QueryRow(`SELECT COUNT(*) FROM instance WHERE id IN (SELECT value FROM json_each(?))
+	err = d.sql.QueryRow(`SELECT COUNT(*) FROM instance WHERE id IN (SELECT value FROM json_each(?))
 AND file_id IS NULL AND sha256_sample IS NULL AND size > 0`, string(list)).Scan(&n)
 	return n, err
 }

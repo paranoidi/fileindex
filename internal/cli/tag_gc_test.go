@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/paranoidi/fileindex/db"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 // absentTag is a tagged file removed from disk and pruned, its content gone for ageDays.
@@ -17,7 +18,7 @@ func absentTag(t *testing.T, ageDays string) (h *harness, d *db.DB, tree, conten
 		t.Fatal(err)
 	}
 	h.mustRun("prune", tree)
-	if _, err := d.Exec("UPDATE content_tag SET gone_at = datetime('now', ?)", "-"+ageDays+" days"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("UPDATE content_tag SET gone_at = datetime('now', ?)", "-"+ageDays+" days"); err != nil {
 		t.Fatal(err)
 	}
 	return h, d, tree, content
@@ -53,7 +54,7 @@ func TestTagGCKeepsNewerAbsentContentTags(t *testing.T) {
 
 func TestTagGCKeepsPresentContentHoweverOld(t *testing.T) {
 	h, d, tree, file := taggedFile(t)
-	if _, err := d.Exec("UPDATE content_tag SET created_at = '2001-01-01 00:00:00'"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("UPDATE content_tag SET created_at = '2001-01-01 00:00:00'"); err != nil {
 		t.Fatal(err)
 	}
 	h.mustRun("tag-gc", "0")
@@ -63,7 +64,7 @@ func TestTagGCKeepsPresentContentHoweverOld(t *testing.T) {
 // gone_at can be stale only through a bug, and must not cost a live tag.
 func TestTagGCRechecksContentIsAbsent(t *testing.T) {
 	h, d, tree, file := taggedFile(t)
-	if _, err := d.Exec("UPDATE content_tag SET gone_at = '2001-01-01 00:00:00'"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("UPDATE content_tag SET gone_at = '2001-01-01 00:00:00'"); err != nil {
 		t.Fatal(err)
 	}
 	h.mustRun("tag-gc", "0")
@@ -76,7 +77,7 @@ func TestContentReturningProtectsTagFromGC(t *testing.T) {
 	writeFile(t, back, content)
 	h.mustRun("scan", tree)
 	var gone *string
-	if err := d.QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone != nil {
+	if err := dbaccess.SQL(d).QueryRow("SELECT CAST(gone_at AS TEXT) FROM content_tag").Scan(&gone); err != nil || gone != nil {
 		t.Errorf("gone_at = %v, %v", gone, err)
 	}
 	h.mustRun("tag-gc", "0")

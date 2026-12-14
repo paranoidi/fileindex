@@ -31,8 +31,8 @@ func MtimeNanos(t time.Time) int64 {
 	return math.MaxInt64
 }
 
-// MtimeTime is the instant of a stored mtime, the zero time when NULL.
-func MtimeTime(n sql.NullInt64) time.Time {
+// mtimeTime is the instant of a stored mtime, the zero time when NULL.
+func mtimeTime(n sql.NullInt64) time.Time {
 	if !n.Valid {
 		return time.Time{}
 	}
@@ -55,16 +55,22 @@ func (f ScannedFile) Path() string { return filepath.Join(f.Dir, f.Name) }
 // Fast is true once its sample is hashed.
 type Recorded struct {
 	Size   int64
-	Mtime  sql.NullInt64
+	mtime  sql.NullInt64
 	Hashed bool
 	Fast   bool
 }
+
+// ModTime is the recorded mtime, the zero time when unknown (HasMtime false).
+func (r Recorded) ModTime() time.Time { return mtimeTime(r.mtime) }
+
+// HasMtime reports whether the record has an mtime.
+func (r Recorded) HasMtime() bool { return r.mtime.Valid }
 
 // recordedAt is the Recorded for a size and mtime, NULL mtime when t is the zero time.
 func recordedAt(size int64, t time.Time) Recorded {
 	r := Recorded{Size: size}
 	if !t.IsZero() {
-		r.Mtime = sql.NullInt64{Int64: MtimeNanos(t), Valid: true}
+		r.mtime = sql.NullInt64{Int64: MtimeNanos(t), Valid: true}
 	}
 	return r
 }
@@ -72,7 +78,7 @@ func recordedAt(size int64, t time.Time) Recorded {
 // Same reports whether the file still has the recorded size and mtime,
 // whether or not it is hashed.
 func (r Recorded) Same(size int64, mtime time.Time) bool {
-	return r.Size == size && r.Mtime.Valid && r.Mtime.Int64 == MtimeNanos(mtime)
+	return r.Size == size && r.mtime.Valid && r.mtime.Int64 == MtimeNanos(mtime)
 }
 
 // Unchanged reports whether the instance is hashed and the file still has the
@@ -104,11 +110,11 @@ type DirLister struct {
 }
 
 func (d *DB) NewDirLister() (*DirLister, error) {
-	child, err := d.Prepare("SELECT id FROM dir WHERE parent_id IS ? AND name = ?")
+	child, err := d.sql.Prepare("SELECT id FROM dir WHERE parent_id IS ? AND name = ?")
 	if err != nil {
 		return nil, err
 	}
-	files, err := d.Prepare(`SELECT filename, size, mtime, file_id IS NOT NULL, sha256_sample IS NOT NULL
+	files, err := d.sql.Prepare(`SELECT filename, size, mtime, file_id IS NOT NULL, sha256_sample IS NOT NULL
 FROM instance WHERE dir_id = ?`)
 	if err != nil {
 		_ = child.Close()
@@ -122,7 +128,7 @@ func (l *DirLister) Close() {
 	_ = l.files.Close()
 }
 
-// dirID is DirByPath, reusing the ids of the components shared with the last path.
+// dirID is dirByPath, reusing the ids of the components shared with the last path.
 // Only found dirs are kept, so a dir created since a miss is found next time.
 func (l *DirLister) dirID(path string) (int64, bool, error) {
 	parts := PathParts(path)
@@ -168,7 +174,7 @@ func (l *DirLister) Files(dir string) (map[string]Recorded, error) {
 	for rows.Next() {
 		var name string
 		var r Recorded
-		if err := rows.Scan(&name, &r.Size, &r.Mtime, &r.Hashed, &r.Fast); err != nil {
+		if err := rows.Scan(&name, &r.Size, &r.mtime, &r.Hashed, &r.Fast); err != nil {
 			return nil, err
 		}
 		out[name] = r
@@ -192,7 +198,7 @@ type DiscoveredFile struct {
 // (see CommitScanBatch).
 func (d *DB) CommitDiscovered(files []DiscoveredFile, dirs []string) (BatchResult, error) {
 	res := BatchResult{Failed: map[int]error{}}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return res, err
 	}
@@ -212,7 +218,7 @@ func (d *DB) CommitDiscovered(files []DiscoveredFile, dirs []string) (BatchResul
 	for _, f := range files {
 		dirID, ok := dirIDs[f.Dir]
 		if !ok {
-			if dirID, err = GetOrCreatePath(q, f.Dir); err != nil {
+			if dirID, err = getOrCreatePath(q, f.Dir); err != nil {
 				return res, err
 			}
 			dirIDs[f.Dir] = dirID
@@ -310,12 +316,12 @@ func (d *DB) UnhashedPages(path string, skipFast bool) (*UnhashedPages, error) {
 	if skipFast {
 		p.query += " AND i.sha256_sample IS NULL"
 	}
-	id, found, err := DirByPath(d, path)
+	id, found, err := dirByPath(d.sql, path)
 	if err != nil {
 		return nil, err
 	}
 	if found {
-		ids, err := TreeIDs(d, id, true)
+		ids, err := treeIDs(d.sql, id, true)
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +331,7 @@ func (d *DB) UnhashedPages(path string, skipFast bool) (*UnhashedPages, error) {
 		}
 		return p, nil
 	}
-	dirID, found, err := DirByPath(d, filepath.Dir(path))
+	dirID, found, err := dirByPath(d.sql, filepath.Dir(path))
 	if err != nil || !found {
 		return nil, err
 	}
@@ -344,7 +350,7 @@ func (p *UnhashedPages) Next(limit int) ([]UnhashedInstance, error) {
 	}
 	var found []row
 	for len(found) == 0 && !p.isDone {
-		rows, err := p.d.Query(p.query+" AND i.id > ? ORDER BY i.id LIMIT ?", append(slices.Clone(p.args), p.after, limit)...)
+		rows, err := p.d.sql.Query(p.query+" AND i.id > ? ORDER BY i.id LIMIT ?", append(slices.Clone(p.args), p.after, limit)...)
 		if err != nil {
 			return nil, err
 		}
@@ -372,7 +378,7 @@ func (p *UnhashedPages) Next(limit int) ([]UnhashedInstance, error) {
 	}
 	out := make([]UnhashedInstance, len(found))
 	for i, r := range found {
-		path, err := p.paths.file(p.d, r.dir, r.name)
+		path, err := p.paths.file(p.d.sql, r.dir, r.name)
 		if err != nil {
 			return nil, err
 		}
@@ -388,7 +394,7 @@ func (d *DB) CountUnhashed(path string, skipFast bool) (int, error) {
 		return 0, err
 	}
 	var n int
-	err = d.QueryRow("SELECT COUNT(*) FROM ("+q+")", args...).Scan(&n)
+	err = d.sql.QueryRow("SELECT COUNT(*) FROM ("+q+")", args...).Scan(&n)
 	return n, err
 }
 
@@ -399,14 +405,14 @@ func (d *DB) unhashedScope(path string, skipFast bool) (string, []any, error) {
 	if skipFast {
 		cols += " AND i.sha256_sample IS NULL"
 	}
-	id, found, err := DirByPath(d, path)
+	id, found, err := dirByPath(d.sql, path)
 	if err != nil {
 		return "", nil, err
 	}
 	if found {
 		return treeCTE + cols + " AND i.dir_id IN (SELECT id FROM dir_tree)", []any{*id}, nil
 	}
-	dirID, found, err := DirByPath(d, filepath.Dir(path))
+	dirID, found, err := dirByPath(d.sql, filepath.Dir(path))
 	if err != nil || !found {
 		return "", nil, err
 	}
@@ -434,7 +440,7 @@ type BatchResult struct {
 // per-file failure instead of aborting the batch.
 func (d *DB) CommitScanBatch(files []ScannedFile) (BatchResult, error) {
 	res := BatchResult{Failed: map[int]error{}}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return res, err
 	}
@@ -449,7 +455,7 @@ func (d *DB) CommitScanBatch(files []ScannedFile) (BatchResult, error) {
 		id, ok := dirs[dir]
 		if !ok {
 			var err error
-			if id, err = GetOrCreatePath(q, dir); err != nil {
+			if id, err = getOrCreatePath(q, dir); err != nil {
 				return nil, err
 			}
 			dirs[dir] = id
@@ -551,7 +557,7 @@ sha256_noexif_jpeg = CASE WHEN ? THEN ? ELSE sha256_noexif_jpeg END WHERE id = ?
 }
 
 // markBack clears gone_at on the content tags of new file rows: their content returned.
-func markBack(q Querier, shas []string) error {
+func markBack(q querier, shas []string) error {
 	if len(shas) == 0 {
 		return nil
 	}
@@ -569,7 +575,7 @@ func markBack(q Querier, shas []string) error {
 
 // promotePending turns the pending tags of instances that now have content into
 // content tags. Empty content takes no tags, so those pending tags just end.
-func promotePending(q Querier) error {
+func promotePending(q querier) error {
 	var some bool
 	if err := q.QueryRow("SELECT EXISTS (SELECT 1 FROM pending_tag)").Scan(&some); err != nil || !some {
 		return err
@@ -593,7 +599,7 @@ type newKey struct {
 // deleteInstancesInTree deletes every instance in the dir's subtree and returns the
 // count. Pending tags of sampled instances are kept as sample tags. The dirs'
 // counts are the caller's to settle.
-func deleteInstancesInTree(q Querier, id int64) (int64, error) {
+func deleteInstancesInTree(q querier, id int64) (int64, error) {
 	if some, err := anyPending(q); err != nil {
 		return 0, err
 	} else if some {
@@ -609,7 +615,7 @@ func deleteInstancesInTree(q Querier, id int64) (int64, error) {
 }
 
 // deleteDirIfEmpty deletes the dir if it has no child dirs and no instances.
-func deleteDirIfEmpty(q Querier, id int64) (bool, error) {
+func deleteDirIfEmpty(q querier, id int64) (bool, error) {
 	r, err := q.Exec(`DELETE FROM dir WHERE id = ?
 AND NOT EXISTS (SELECT 1 FROM dir WHERE parent_id = ?)
 AND NOT EXISTS (SELECT 1 FROM instance WHERE dir_id = ?)`, id, id, id)
@@ -633,7 +639,7 @@ func missing(p string) (gone bool, isDir bool, err error) {
 	return false, false, err
 }
 
-// PruneDir deletes records under the dir at path (id) that are gone from disk,
+// PruneDir deletes records under the dir at path that are gone from disk,
 // passing one line per removal to log. The start dir itself is kept; a path
 // missing from disk loses everything under it. A dir still on disk is kept
 // even when it holds nothing.
@@ -647,8 +653,16 @@ func missing(p string) (gone bool, isDir bool, err error) {
 // ctx.Err() returned with the counts. Orphaned file rows are left to the caller.
 // onCommit (may be nil) is called after each commit that removed something, with
 // the dirs that held what was removed.
-func (d *DB) PruneDir(ctx context.Context, path string, id int64, onDir func(dir string, checked int), log func(msg string), onCommit func(dirs []string)) (files, dirs int64, err error) {
-	tx, err := d.Begin()
+func (d *DB) PruneDir(ctx context.Context, path string, onDir func(dir string, checked int), log func(msg string), onCommit func(dirs []string)) (files, dirs int64, err error) {
+	id, found, err := d.dirID(path)
+	if err != nil || !found { // a path the index lacks has nothing to prune
+		return 0, 0, err
+	}
+	return d.pruneDir(ctx, path, id, onDir, log, onCommit)
+}
+
+func (d *DB) pruneDir(ctx context.Context, path string, id int64, onDir func(dir string, checked int), log func(msg string), onCommit func(dirs []string)) (files, dirs int64, err error) {
+	tx, err := d.begin()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -684,7 +698,7 @@ func (d *DB) PruneDir(ctx context.Context, path string, id int64, onDir func(dir
 		if err := commit(); err != nil {
 			return err
 		}
-		next, err := d.Begin()
+		next, err := d.begin()
 		if err != nil {
 			return err
 		}
@@ -834,7 +848,7 @@ func (d *DB) PruneDir(ctx context.Context, path string, id int64, onDir func(dir
 // logPendingFiles logs the pending tags of the named instances of a dir about to
 // go: the file went before its hash landed, so the tag has no content to stay on.
 // A sampled instance's tag is kept as a sample tag; any other is lost.
-func logPendingFiles(q Querier, dir string, id int64, names string, log func(string)) error {
+func logPendingFiles(q querier, dir string, id int64, names string, log func(string)) error {
 	rows, err := q.Query(`SELECT i.filename, t.name, i.sha256_sample IS NOT NULL AND i.size > 0 FROM instance i
 CROSS JOIN pending_tag p ON p.instance_id = i.id CROSS JOIN tag t ON t.id = p.tag_id
 WHERE i.dir_id = ? AND i.filename IN (SELECT value FROM json_each(?)) ORDER BY 1, 2`, id, names)
@@ -859,7 +873,7 @@ WHERE i.dir_id = ? AND i.filename IN (SELECT value FROM json_each(?)) ORDER BY 1
 
 // logPendingTree logs how many pending tags the dir tree at path keeps by sample
 // and how many it loses.
-func logPendingTree(q Querier, path string, id int64, log func(string)) error {
+func logPendingTree(q querier, path string, id int64, log func(string)) error {
 	var kept, lost int
 	err := q.QueryRow(treeCTE+`SELECT COALESCE(SUM(i.sha256_sample IS NOT NULL AND i.size > 0), 0),
 COALESCE(SUM(i.sha256_sample IS NULL OR i.size = 0), 0) FROM dir_tree t CROSS JOIN instance i ON i.dir_id = t.id
@@ -877,10 +891,10 @@ CROSS JOIN pending_tag p ON p.instance_id = i.id`, id).Scan(&kept, &lost)
 }
 
 func (d *DB) strings(query string, args ...any) ([]string, error) {
-	return queryStrings(d, query, args...)
+	return queryStrings(d.sql, query, args...)
 }
 
-func queryStrings(q Querier, query string, args ...any) ([]string, error) {
+func queryStrings(q querier, query string, args ...any) ([]string, error) {
 	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -897,7 +911,7 @@ func queryStrings(q Querier, query string, args ...any) ([]string, error) {
 	return out, rows.Err()
 }
 
-// stmtCache is a Querier over tx that prepares each query once; a batch runs
+// stmtCache is a querier over tx that prepares each query once; a batch runs
 // the same few statements thousands of times and parsing them dominated (scan).
 type stmtCache struct {
 	tx    *sql.Tx
@@ -943,7 +957,7 @@ type Pruned struct{ Files, Dirs int64 }
 // file rows. On cancel the cleanup still runs, and ctx.Err() is returned
 // with the counts so far.
 func (d *DB) PrunePath(ctx context.Context, path string, onDir func(dir string, checked int), log func(msg string)) (Pruned, error) {
-	id, found, err := DirByPath(d, path)
+	id, found, err := dirByPath(d.sql, path)
 	if err != nil {
 		return Pruned{}, err
 	}
@@ -951,7 +965,7 @@ func (d *DB) PrunePath(ctx context.Context, path string, onDir func(dir string, 
 		return Pruned{}, fmt.Errorf("Path '%s' not found in database", path)
 	}
 	var p Pruned
-	p.Files, p.Dirs, err = d.PruneDir(ctx, path, *id, onDir, log, nil) // keeps path itself
+	p.Files, p.Dirs, err = d.pruneDir(ctx, path, *id, onDir, log, nil) // keeps path itself
 	if err != nil && ctx.Err() == nil {
 		return p, err
 	}
@@ -975,7 +989,7 @@ type RemovedTree struct{ Instances, Files, Dirs int64 }
 
 // RemoveTree deletes, in one transaction, the indexed dir at path with everything
 // under it, the file rows only its instances used, and the ancestors left empty
-// (path scaffolding, as GetOrCreatePath made it). Its cost follows the tree, not
+// (path scaffolding, as getOrCreatePath made it). Its cost follows the tree, not
 // the index: paras-commander calls it per removed dir. Orphans from earlier work
 // stay for the next sweep, and Files does not count them. The disk is not looked at.
 // ponytail: holds the tree's file ids and their JSON, about 16 bytes per hashed
@@ -983,14 +997,14 @@ type RemovedTree struct{ Instances, Files, Dirs int64 }
 // ever matters.
 func (d *DB) RemoveTree(path string) (RemovedTree, error) {
 	var r RemovedTree
-	id, found, err := DirByPath(d, path)
+	id, found, err := dirByPath(d.sql, path)
 	if err != nil {
 		return r, err
 	}
 	if !found {
 		return r, fmt.Errorf("Path '%s' not found in database", path)
 	}
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return r, err
 	}
@@ -1036,7 +1050,7 @@ CROSS JOIN instance i ON i.dir_id = t.id WHERE i.file_id IS NOT NULL`, *id)
 
 // deleteOrphansOf deletes the given file rows that no instance references. The
 // ids go in as one JSON value, so any number fits; repeats are harmless.
-func deleteOrphansOf(q Querier, ids []int64) (int64, error) {
+func deleteOrphansOf(q querier, ids []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -1062,13 +1076,13 @@ AND NOT EXISTS (SELECT 1 FROM instance WHERE file_id = file.id)`, string(list))
 // looked at.
 func (d *DB) RemoveInstance(path string) (RemovedTree, error) {
 	var r RemovedTree
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return r, err
 	}
 	defer tx.Rollback()
 	notFound := fmt.Errorf("Path '%s' not found in database: %w", path, fs.ErrNotExist)
-	dirID, found, err := DirByPath(tx, filepath.Dir(path))
+	dirID, found, err := dirByPath(tx, filepath.Dir(path))
 	if err != nil {
 		return r, err
 	}

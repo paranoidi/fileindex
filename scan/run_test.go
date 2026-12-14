@@ -13,6 +13,8 @@ import (
 
 	"github.com/paranoidi/fileindex/config"
 	"github.com/paranoidi/fileindex/db"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 	"github.com/paranoidi/fileindex/scan"
 )
 
@@ -122,19 +124,17 @@ func TestLibraryAPI(t *testing.T) {
 		t.Error("recursive on a file: want error")
 	}
 
-	id, found, err := db.DirByPath(d, orchard)
-	if err != nil || !found {
-		t.Fatalf("DirByPath: %v %v", found, err)
+	if found, err := d.IsDir(orchard); err != nil || !found {
+		t.Fatalf("IsDir: %v %v", found, err)
 	}
-	files, _, err := d.ListDir(*id)
+	files, _, err := d.ListDir(orchard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(files) != 2 || files[1].Name != "pebble.jpg" || !slices.Equal(files[1].Tags, []string{"amber", "velvet"}) || files[0].Tags != nil {
 		t.Fatalf("ListDir: %+v", files)
 	}
-	rootID, _, _ := db.DirByPath(d, tree)
-	_, subdirs, err := d.ListDir(*rootID)
+	_, subdirs, err := d.ListDir(tree)
 	if err != nil || len(subdirs) != 2 || subdirs[0].Tags != nil || !slices.Equal(subdirs[1].Tags, []string{"amber", "velvet"}) {
 		t.Fatalf("subdirs %+v, %v", subdirs, err)
 	}
@@ -159,10 +159,10 @@ func TestLibraryAPI(t *testing.T) {
 	if _, err := d.Move(willow, filepath.Join(willow, "nested"), nil); err == nil {
 		t.Error("dir into itself: want error")
 	}
-	if _, found, _ := db.DirByPath(d, willow); !found {
+	if found, _ := d.IsDir(willow); !found {
 		t.Fatal("willow not indexed after Move")
 	}
-	if _, found, _ := db.DirByPath(d, orchard); found {
+	if found, _ := d.IsDir(orchard); found {
 		t.Fatal("orchard still indexed after Move")
 	}
 
@@ -201,17 +201,18 @@ func TestRunCancelDuringPrune(t *testing.T) {
 	if !st.Interrupted || len(rec.pruned) != 1 || st.PrunedFiles != 0 {
 		t.Fatalf("stats %+v, pruned dirs %v", st, rec.pruned)
 	}
-	count := func(q string) int {
-		var n int
-		if err := d.QueryRow(q).Scan(&n); err != nil {
+	var orphans int
+	if err := dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM file WHERE id NOT IN (SELECT file_id FROM instance)").Scan(&orphans); err != nil || orphans != 0 {
+		t.Errorf("%d orphan file rows, %v", orphans, err)
+	}
+	stats := func() db.Stats {
+		st, err := d.Stats()
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n
+		return st
 	}
-	if n := count("SELECT COUNT(*) FROM file WHERE id NOT IN (SELECT file_id FROM instance)"); n != 0 {
-		t.Errorf("%d orphan file rows", n)
-	}
-	if n := count("SELECT COUNT(*) FROM instance"); n != len(names) {
+	if n := stats().Instances; n != int64(len(names)) {
 		t.Errorf("%d instances left, want %d untouched", n, len(names))
 	}
 
@@ -220,16 +221,14 @@ func TestRunCancelDuringPrune(t *testing.T) {
 	if err != nil || st.Interrupted || st.PrunedFiles != int64(len(names)) {
 		t.Fatalf("rerun: %+v, %v", st, err)
 	}
-	if n := count("SELECT COUNT(*) FROM file"); n != 0 {
+	if n := stats().Files; n != 0 {
 		t.Errorf("%d file rows left", n)
 	}
 }
 
 func TestRequireSchemaNewer(t *testing.T) {
 	d, _ := newIndex(t)
-	if _, err := d.Exec("INSERT INTO schema_version (version) VALUES (?)", db.SchemaVersion+1); err != nil {
-		t.Fatal(err)
-	}
+	indextest.SetSchemaVersion(t, d, db.SchemaVersion+1)
 	if err := d.RequireSchema(); !errors.Is(err, db.ErrNewerSchema) {
 		t.Errorf("RequireSchema = %v, want ErrNewerSchema", err)
 	}
@@ -325,25 +324,20 @@ func TestRunSkipsOwnDatabase(t *testing.T) {
 	if err := d.Init(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		t.Fatal(err)
-	}
 	write(t, tree, "notes/kettle.txt", "state/index.sqlite-backup")
 	st, err := scan.Run(context.Background(), d, []string{tree}, scan.Options{}, &recorder{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var names []string
-	rows, err := d.Query("SELECT filename FROM instance ORDER BY filename")
+	entries, err := d.FilesUnder(tree, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for rows.Next() {
-		var n string
-		rows.Scan(&n)
-		names = append(names, n)
+	for _, e := range entries {
+		names = append(names, filepath.Base(e.Path))
 	}
-	rows.Close()
+	slices.Sort(names)
 	if !slices.Equal(names, []string{"index.sqlite-backup", "kettle.txt"}) || st.Skipped < 1 {
 		t.Errorf("indexed %q, skipped %d", names, st.Skipped)
 	}

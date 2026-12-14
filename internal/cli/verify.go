@@ -113,13 +113,13 @@ type verifyIssue struct {
 }
 
 func (a *app) verifyDir(d *db.DB, path string, recursive, quiet bool) error {
-	id, found, err := db.DirByPath(d, path)
+	found, err := d.IsDir(path)
 	if err != nil {
 		return err
 	}
 	var entries []db.Entry
 	if found {
-		if entries, err = d.FilesUnder(*id, recursive); err != nil {
+		if entries, err = d.FilesUnder(path, recursive); err != nil {
 			return err
 		}
 	}

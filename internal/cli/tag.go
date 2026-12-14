@@ -36,17 +36,14 @@ func (a *app) tagTarget(d *db.DB, path string, recursive bool) (db.TagTarget, er
 		}
 		return db.TagTarget{Instances: []int64{id}}, nil
 	case fi.IsDir():
-		id, found, err := db.DirByPath(d, path)
+		found, err := d.IsDir(path)
 		if err != nil {
 			return db.TagTarget{}, err
 		}
 		if !found {
 			return db.TagTarget{}, fmt.Errorf("Directory not found in database: %s", path)
 		}
-		if recursive {
-			return d.TreeTarget(*id)
-		}
-		return db.TagTarget{Dirs: []int64{*id}}, nil
+		return d.IndexTagTarget(path, recursive)
 	}
 	return db.TagTarget{}, fmt.Errorf("Path is not a file or directory: %s", path)
 }
@@ -276,12 +273,12 @@ func findTaggedCmd(a *app) *cobra.Command {
 				return err
 			}
 			var results []string
-			id, found, err := db.DirByPath(d, path)
+			found, err := d.IsDir(path)
 			if err != nil {
 				return err
 			}
 			if found {
-				if results, err = d.FindByTags(*id, tags, recursive); err != nil {
+				if results, err = d.FindByTags(path, tags, recursive); err != nil {
 					return err
 				}
 			}

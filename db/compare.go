@@ -28,9 +28,17 @@ func (e Entry) Recorded() Recorded {
 	return r
 }
 
-// FilesUnder lists the instances directly in dir id, or in its whole tree with
-// recursive, sorted by path.
-func (d *DB) FilesUnder(id int64, recursive bool) ([]Entry, error) {
+// FilesUnder lists the instances directly in the dir at path, or in its whole
+// tree with recursive, sorted by path. A path the index lacks lists nothing.
+func (d *DB) FilesUnder(path string, recursive bool) ([]Entry, error) {
+	id, found, err := d.dirID(path)
+	if err != nil || !found {
+		return nil, err
+	}
+	return d.filesUnder(id, recursive)
+}
+
+func (d *DB) filesUnder(id int64, recursive bool) ([]Entry, error) {
 	q := `SELECT i.dir_id, i.filename, COALESCE(f.sha256_noexif_jpeg, f.sha256, ''), COALESCE(f.sha256, ''), COALESCE(f.md5, ''),
 COALESCE(f.sha256_noexif_jpeg IS NOT NULL, 0), i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i LEFT JOIN file f ON i.file_id = f.id `
@@ -39,7 +47,7 @@ FROM instance i LEFT JOIN file f ON i.file_id = f.id `
 	} else {
 		q += "WHERE i.dir_id = ?"
 	}
-	rows, err := d.Query(q, id)
+	rows, err := d.sql.Query(q, id)
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +61,7 @@ FROM instance i LEFT JOIN file f ON i.file_id = f.id `
 			rows.Close()
 			return nil, err
 		}
-		e.Mtime = MtimeTime(mtime)
+		e.Mtime = mtimeTime(mtime)
 		out = append(out, e)
 		dirs = append(dirs, dir)
 	}
@@ -62,11 +70,11 @@ FROM instance i LEFT JOIN file f ON i.file_id = f.id `
 		return nil, err
 	}
 	paths := dirPaths{}
-	if err := paths.preload(d, dirs); err != nil {
+	if err := paths.preload(d.sql, dirs); err != nil {
 		return nil, err
 	}
 	for i := range out {
-		if out[i].Path, err = paths.file(d, dirs[i], out[i].Path); err != nil {
+		if out[i].Path, err = paths.file(d.sql, dirs[i], out[i].Path); err != nil {
 			return nil, err
 		}
 	}
@@ -84,16 +92,74 @@ type DupGroup struct {
 	Unverified []string
 }
 
+// scopeFilter resolves scope, the dir paths a query is limited to, to the ids of
+// their trees. nil, or a scope holding "/", is the whole index: a nil filter. Paths the
+// index lacks add nothing, so a non-nil scope of only those gives an empty non-nil filter,
+// which matches nothing.
+func (d *DB) scopeFilter(scope []string) ([]int64, error) {
+	if scope == nil || slices.Contains(scope, "/") {
+		return nil, nil
+	}
+	filter := []int64{}
+	for _, p := range scope {
+		id, found, err := d.dirID(p)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		ids, err := treeIDs(d.sql, &id, true)
+		if err != nil {
+			return nil, err
+		}
+		filter = append(filter, ids...)
+	}
+	return filter, nil
+}
+
 // Duplicates ignores unhashed instances. It returns content groups with 2+ instances, biggest first. With a
-// filter (a dir tree's ids), a group is kept if any instance is inside it, or
+// scope (dir paths), a group is kept if any instance is inside the trees of the scope's dirs, or
 // with within, only if all are. Instances are read as rows, so names with
 // "; " are safe.
 //
-// Without a filter it reads the whole index. With one, the query starts from the
-// content keys of the filter's dirs and looks the other copies up through the
-// file hash indexes, so its cost follows the filter, not the index; a group
-// inside the filter always has a key there. An empty non-nil filter has none.
-func (d *DB) Duplicates(filter []int64, within bool) ([]DupGroup, error) {
+// A nil scope, or one holding "/", is the whole index. A non-nil scope reads its trees: the query starts from the
+// content keys of the scope's dirs and looks the other copies up through the
+// file hash indexes, so its cost follows the scope, not the index; a group
+// inside the scope always has a key there. Paths the index lacks add nothing: a
+// non-nil scope of only those has no groups.
+func (d *DB) Duplicates(scope []string, within bool) ([]DupGroup, error) {
+	filter, err := d.scopeFilter(scope)
+	if err != nil {
+		return nil, err
+	}
+	return d.duplicates(filter, within)
+}
+
+// PotentialDuplicates is Duplicates for the sets of 2+ instances with the same
+// size and sample hash where at least one is only fast-hashed; see potentialDuplicates.
+func (d *DB) PotentialDuplicates(scope []string, within bool) ([]DupGroup, error) {
+	filter, err := d.scopeFilter(scope)
+	if err != nil {
+		return nil, err
+	}
+	return d.potentialDuplicates(filter, within)
+}
+
+// CountNotFullyHashed counts the instances of at least minSize without a full
+// hash inside scope's trees (nil = everywhere, as in Duplicates): fast-hashed
+// ones, and those with no hash at all.
+func (d *DB) CountNotFullyHashed(scope []string, minSize int64) (fast, none int, err error) {
+	filter, err := d.scopeFilter(scope)
+	if err != nil {
+		return 0, 0, err
+	}
+	return d.countNotFullyHashed(filter, minSize)
+}
+
+// duplicates is Duplicates over a filter of dir ids: nil is the whole index, an
+// empty non-nil filter has none.
+func (d *DB) duplicates(filter []int64, within bool) ([]DupGroup, error) {
 	if filter != nil {
 		ids, err := json.Marshal(filter)
 		if err != nil {
@@ -135,11 +201,11 @@ FROM cand c CROSS JOIN file f ON f.id = c.id CROSS JOIN instance i ON i.file_id 
 WHERE f.filesize > 0`, filter, within)
 }
 
-// PotentialDuplicates returns the sets of 2+ instances with the same size and
+// potentialDuplicates returns the sets of 2+ instances with the same size and
 // sample hash where at least one is only fast-hashed, biggest first; filter and
 // within work as in Duplicates. A set with no fast-hashed member is left out:
 // its full hashes already say whether it is a duplicate.
-func (d *DB) PotentialDuplicates(filter []int64, within bool) ([]DupGroup, error) {
+func (d *DB) potentialDuplicates(filter []int64, within bool) ([]DupGroup, error) {
 	// Starts from the fast-hashed rows and looks hashed ones up by their keys (CROSS
 	// JOIN fixes that order), so its cost follows the number of fast-hashed files, not
 	// the size of the index. INDEXED BY because the planner otherwise picks
@@ -160,10 +226,8 @@ FROM (SELECT *, COUNT(*) OVER (PARTITION BY size, head) AS n FROM inst)
 WHERE n > 1`, filter, within)
 }
 
-// CountNotFullyHashed counts the instances of at least minSize without a full
-// hash, inside filter's dirs (nil = everywhere): fast-hashed ones, and those
-// with no hash at all.
-func (d *DB) CountNotFullyHashed(filter []int64, minSize int64) (fast, none int, err error) {
+// countNotFullyHashed is CountNotFullyHashed over a filter of dir ids.
+func (d *DB) countNotFullyHashed(filter []int64, minSize int64) (fast, none int, err error) {
 	q, args := "SELECT COUNT(*), COUNT(sha256_sample) FROM instance WHERE file_id IS NULL AND size >= ?", []any{minSize}
 	if filter != nil {
 		ids, err := json.Marshal(filter)
@@ -173,7 +237,7 @@ func (d *DB) CountNotFullyHashed(filter []int64, minSize int64) (fast, none int,
 		q, args = q+" AND dir_id IN (SELECT value FROM json_each(?))", append(args, string(ids))
 	}
 	var total int
-	err = d.QueryRow(q, args...).Scan(&total, &fast)
+	err = d.sql.QueryRow(q, args...).Scan(&total, &fast)
 	return fast, total - fast, err
 }
 
@@ -182,7 +246,7 @@ func (d *DB) CountNotFullyHashed(filter []int64, minSize int64) (fast, none int,
 // groups biggest first. args are the query's arguments. Dir paths are resolved
 // only for the groups kept.
 func (d *DB) dupGroups(query string, filter []int64, within bool, args ...any) ([]DupGroup, error) {
-	rows, err := d.Query(query, args...)
+	rows, err := d.sql.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +306,7 @@ func (d *DB) dupGroups(query string, filter []int64, within bool, args ...any) (
 		return nil, nil
 	}
 	paths := dirPaths{}
-	if err := paths.preload(d, dirs); err != nil {
+	if err := paths.preload(d.sql, dirs); err != nil {
 		return nil, err
 	}
 	type keyed struct {
@@ -258,7 +322,7 @@ func (d *DB) dupGroups(query string, filter []int64, within bool, args ...any) (
 			g.Size = min(g.Size, in.size)
 			largest = max(largest, in.size)
 			total += in.size
-			p, err := paths.file(d, in.dir, in.name)
+			p, err := paths.file(d.sql, in.dir, in.name)
 			if err != nil {
 				return nil, err
 			}
@@ -300,22 +364,27 @@ func (r FileRecord) Recorded() Recorded {
 func (d *DB) FileInfo(path string) (FileRecord, bool, error) {
 	var r FileRecord
 	var mtime sql.NullInt64
-	dirID, found, err := DirByPath(d, filepath.Dir(path))
+	dirID, found, err := dirByPath(d.sql, filepath.Dir(path))
 	if err != nil || !found {
 		return r, false, err
 	}
-	err = d.QueryRow(`SELECT COALESCE(f.md5, ''), COALESCE(f.sha256, ''), i.file_id IS NOT NULL, i.size, i.mtime
+	err = d.sql.QueryRow(`SELECT COALESCE(f.md5, ''), COALESCE(f.sha256, ''), i.file_id IS NOT NULL, i.size, i.mtime
 FROM instance i LEFT JOIN file f ON i.file_id = f.id
 WHERE i.dir_id = ? AND i.filename = ?`, *dirID, filepath.Base(path)).Scan(&r.MD5, &r.SHA256, &r.Hashed, &r.Size, &mtime)
-	r.Mtime = MtimeTime(mtime)
+	r.Mtime = mtimeTime(mtime)
 	if err == sql.ErrNoRows {
 		return r, false, nil
 	}
 	return r, err == nil, err
 }
 
-// DirTags returns a dir's tag names, sorted.
-func (d *DB) DirTags(id int64) ([]string, error) {
+// DirTags returns the tag names of the dir at path, sorted; a path the index
+// lacks has none.
+func (d *DB) DirTags(path string) ([]string, error) {
+	id, found, err := d.dirID(path)
+	if err != nil || !found {
+		return nil, err
+	}
 	return d.strings(`SELECT t.name FROM tag t JOIN dir_tag dt ON t.id = dt.tag_id
 WHERE dt.dir_id = ? ORDER BY t.name`, id)
 }

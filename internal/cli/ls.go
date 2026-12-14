@@ -38,14 +38,14 @@ func lsCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			id, found, err := db.DirByPath(d, path)
+			found, err := d.IsDir(path)
 			if err != nil {
 				return err
 			}
 			if !found {
 				return fmt.Errorf("Path '%s' not found in database", path)
 			}
-			files, subdirs, err := d.ListDir(*id)
+			files, subdirs, err := d.ListDir(path)
 			if err != nil {
 				return err
 			}

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
 )
 
 // checkUnhashed compares every dir's unhashed_below with a count made here, in
@@ -78,7 +78,7 @@ func unhashedOf(t testing.TB, d *db.DB, path string) int64 {
 // count after each step.
 func TestUnhashedBelowScenario(t *testing.T) {
 	defer func(n int64) { *db.PruneBatch = n }(*db.PruneBatch)
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -201,8 +201,7 @@ func TestUnhashedBelowScenario(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rootID := dirID("")
-	if _, _, err := d.PruneDir(context.Background(), root, rootID, nil, func(string) {}, func([]string) { check("prune commit", false) }); err != nil {
+	if _, _, err := d.PruneDir(context.Background(), root, nil, func(string) {}, func([]string) { check("prune commit", false) }); err != nil {
 		t.Fatal(err)
 	}
 	check("prune", true)
@@ -282,7 +281,7 @@ func TestUnhashedBelowScenario(t *testing.T) {
 
 // Merging two dirs that each hold the same nested names counts every level once.
 func TestMergeDirNestedCount(t *testing.T) {
-	d := dbtest.New(t)
+	d := indextest.New(t)
 	at := time.Unix(1700000000, 0)
 	var files []db.DiscoveredFile
 	for _, p := range []string{"/m/left/a/b/lamp", "/m/left/a/b/desk", "/m/right/a/b/chair", "/m/right/a/shelf", "/m/left/a/rug"} {
@@ -307,8 +306,8 @@ func TestMergeDirNestedCount(t *testing.T) {
 
 // Recount repairs damaged counts, and ListDir reports a subdir that holds an unhashed file.
 func TestRecountAndListDir(t *testing.T) {
-	d := dbtest.New(t)
-	dbtest.AddFile(t, d, "/m/tulip/bulb.txt", "bulb")
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/tulip/bulb.txt", "bulb")
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{{Dir: "/m/rose/thorn", Name: "bud.txt", Size: 1, Mtime: time.Unix(1700000000, 0)}}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -322,8 +321,7 @@ func TestRecountAndListDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkUnhashed(t, d)
-	m, _, _ := db.DirByPath(d, "/m")
-	_, subdirs, err := d.ListDir(*m)
+	_, subdirs, err := d.ListDir("/m")
 	if err != nil {
 		t.Fatal(err)
 	}

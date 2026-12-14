@@ -39,23 +39,21 @@ func duplicatesCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			var filter []int64
+			var scope []string
 			if len(args) > 0 {
 				// The path is matched as written, without touching the filesystem.
-				id, found, err := db.DirByPath(d, args[0])
+				found, err := d.IsDir(args[0])
 				if err != nil {
 					return err
 				}
 				if !found {
 					return fmt.Errorf("Path '%s' not found in database", args[0])
 				}
-				if filter, err = db.TreeIDs(d, id, true); err != nil {
-					return err
-				}
+				scope = []string{args[0]}
 			}
 			fmt.Fprintln(a.stdout, "Finding duplicates...")
 			potentialSets := func() ([]db.DupGroup, error) {
-				all, err := d.PotentialDuplicates(filter, within)
+				all, err := d.PotentialDuplicates(scope, within)
 				return atLeast(all, minSize), err
 			}
 			if fullHash {
@@ -67,7 +65,7 @@ func duplicatesCmd(a *app) *cobra.Command {
 					return err
 				}
 			}
-			all, err := d.Duplicates(filter, within)
+			all, err := d.Duplicates(scope, within)
 			if err != nil {
 				return err
 			}
@@ -76,7 +74,7 @@ func duplicatesCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fast, none, err := d.CountNotFullyHashed(filter, minSize)
+			fast, none, err := d.CountNotFullyHashed(scope, minSize)
 			if err != nil {
 				return err
 			}

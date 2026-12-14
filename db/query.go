@@ -27,7 +27,7 @@ type Match struct {
 // sorted by path. It reads in one transaction so a concurrent prune
 // or mv can't delete a dir between the instance query and the path lookups.
 func (d *DB) FindByHash(h string) ([]Match, error) {
-	tx, err := d.DB.Begin()
+	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ WHERE f.md5 = ?1 OR f.sha256 = ?1 OR f.sha256_noexif_jpeg = ?1 OR f.sha256_sampl
 			rows.Close()
 			return nil, err
 		}
-		r.m.Mtime = MtimeTime(r.mtime)
+		r.m.Mtime = mtimeTime(r.mtime)
 		found = append(found, r)
 	}
 	rows.Close()
@@ -106,10 +106,15 @@ type Found struct {
 	Hashed bool
 }
 
-// FindByName matches basenames under the dir root (not root itself),
+// FindByName matches basenames under the dir rootDir (not rootDir itself; a
+// rootDir the index lacks matches nothing),
 // case-insensitively: the pattern is lowered like the stored *_lower columns.
 // Files sorted by name come first, then dirs sorted by name.
-func (d *DB) FindByName(pattern string, root int64, files, dirs bool) ([]Found, error) {
+func (d *DB) FindByName(pattern string, rootDir string, files, dirs bool) ([]Found, error) {
+	root, found, err := d.dirID(rootDir)
+	if err != nil || !found {
+		return nil, err
+	}
 	lower := Lower(pattern)
 	like := likePattern(lower)
 	var out []Found
@@ -126,7 +131,7 @@ func (d *DB) FindByName(pattern string, root int64, files, dirs bool) ([]Found, 
 	}
 	if dirs {
 		// ponytail: dirs are ~10x fewer than instances, so plain LIKE; add a dir trigram table if this shows up slow
-		rows, err := d.Query(treeCTE+`SELECT d.id, d.name FROM dir d
+		rows, err := d.sql.Query(treeCTE+`SELECT d.id, d.name FROM dir d
 WHERE d.id IN (SELECT id FROM dir_tree) AND d.name_lower LIKE ? ESCAPE '\' AND d.id IS NOT ?
 ORDER BY d.name`, root, like, root)
 		if err != nil {
@@ -146,11 +151,11 @@ ORDER BY d.name`, root, like, root)
 		}
 		rows.Close()
 		paths := dirPaths{}
-		if err := paths.preload(d, ids); err != nil {
+		if err := paths.preload(d.sql, ids); err != nil {
 			return nil, err
 		}
 		for i, id := range ids {
-			if out[start+i].Path, err = paths.dir(d, id); err != nil {
+			if out[start+i].Path, err = paths.dir(d.sql, id); err != nil {
 				return nil, err
 			}
 		}
@@ -158,16 +163,20 @@ ORDER BY d.name`, root, like, root)
 	return out, nil
 }
 
-// FindByWords matches filenames under the dir root against an FTS5 query
+// FindByWords matches filenames under the dir rootDir against an FTS5 query
 // (words, prefix*, "phrases", AND/OR/NOT), ignoring case and diacritics.
 // Results are sorted by name.
-func (d *DB) FindByWords(query string, root int64) ([]Found, error) {
+func (d *DB) FindByWords(query string, rootDir string) ([]Found, error) {
+	root, found, err := d.dirID(rootDir)
+	if err != nil || !found {
+		return nil, err
+	}
 	return d.findFiles("i.id IN (SELECT rowid FROM instance_words WHERE instance_words MATCH ?)", root, query)
 }
 
 // findFiles returns the instances under root matching cond, sorted by name.
 func (d *DB) findFiles(cond string, root int64, args ...any) ([]Found, error) {
-	rows, err := d.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL
+	rows, err := d.sql.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i
 WHERE i.dir_id IN (SELECT id FROM dir_tree) AND `+cond+`
 ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
@@ -184,7 +193,7 @@ ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
 			rows.Close()
 			return nil, err
 		}
-		f.Mtime = MtimeTime(mtime)
+		f.Mtime = mtimeTime(mtime)
 		out = append(out, f)
 		dirIDs = append(dirIDs, dir)
 	}
@@ -193,11 +202,11 @@ ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
 		return nil, err
 	}
 	paths := dirPaths{}
-	if err := paths.preload(d, dirIDs); err != nil {
+	if err := paths.preload(d.sql, dirIDs); err != nil {
 		return nil, err
 	}
 	for i := range out {
-		if out[i].Path, err = paths.file(d, dirIDs[i], out[i].Name); err != nil {
+		if out[i].Path, err = paths.file(d.sql, dirIDs[i], out[i].Name); err != nil {
 			return nil, err
 		}
 	}
@@ -222,15 +231,24 @@ type ListedDir struct {
 	Unhashed bool
 }
 
-// ListDir returns a dir's files and subdirs, each sorted by name, with their
-// tags, in five queries whatever the dir holds.
+// ListDir returns the files and subdirs of the dir at path, each sorted by
+// name, with their tags, in five queries whatever the dir holds. A path the
+// index lacks lists empty (IsDir tells it from an empty dir).
 // ponytail: dirs carry no size or mtime; tree totals cost a subtree walk each.
-func (d *DB) ListDir(id int64) (files []ListedFile, subdirs []ListedDir, err error) {
+func (d *DB) ListDir(path string) (files []ListedFile, subdirs []ListedDir, err error) {
+	id, found, err := d.dirID(path)
+	if err != nil || !found {
+		return nil, nil, err
+	}
+	return d.listDir(id)
+}
+
+func (d *DB) listDir(id int64) (files []ListedFile, subdirs []ListedDir, err error) {
 	tags, err := d.fileTagsByName(id)
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := d.Query(`SELECT i.filename, i.size, i.mtime, i.file_id IS NOT NULL
+	rows, err := d.sql.Query(`SELECT i.filename, i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	if err != nil {
 		return nil, nil, err
@@ -242,7 +260,7 @@ FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 			rows.Close()
 			return nil, nil, err
 		}
-		f.Mtime = MtimeTime(mtime)
+		f.Mtime = mtimeTime(mtime)
 		f.Tags = tags[f.Name]
 		files = append(files, f)
 	}
@@ -254,7 +272,7 @@ FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	if tags, err = d.tagsByName(subdirTags, id); err != nil {
 		return nil, nil, err
 	}
-	rows, err = d.Query("SELECT name, unhashed_below > 0 FROM dir WHERE parent_id = ? ORDER BY name", id)
+	rows, err = d.sql.Query("SELECT name, unhashed_below > 0 FROM dir WHERE parent_id = ? ORDER BY name", id)
 	if err != nil {
 		return nil, nil, err
 	}

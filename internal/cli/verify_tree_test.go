@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
 )
 
 // --- tree: annotation and rendering ---
@@ -83,7 +83,7 @@ func TestTreeCommand(t *testing.T) {
 	writeFile(t, filepath.Join(tree, "both", "only_in_db.jpg"), "x")
 	h.mustRun("scan", tree)
 	os.Remove(filepath.Join(tree, "both", "only_in_db.jpg"))
-	dbtest.AddFile(t, d, filepath.Join(tree, "db_only_dir", "z.jpg"), "z")
+	indextest.AddFile(t, d, filepath.Join(tree, "db_only_dir", "z.jpg"), "z")
 	writeFile(t, filepath.Join(tree, "fs_only_dir", "new.jpg"), "n")
 	writeFile(t, filepath.Join(tree, "both", "empty.jpg"), "")  // 0-byte files count
 	writeFile(t, filepath.Join(tree, ".cache", "c.jpg"), "c")   // excluded dir

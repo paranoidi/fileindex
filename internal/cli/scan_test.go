@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/paranoidi/fileindex/db"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 func writeFile(t *testing.T, p, content string) {
@@ -33,7 +34,7 @@ func scanHarness(t *testing.T) (*harness, *db.DB, string) {
 func count(t *testing.T, d *db.DB, table string) int {
 	t.Helper()
 	var n int
-	if err := d.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+	if err := dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -64,14 +65,14 @@ func TestScanStoresAbsolutePaths(t *testing.T) {
 	out := h.mustRun("scan", tree)
 	wantLines(t, out, "Scanning 1 path(s)...", "Files processed: 1", "Files added: 1", "Total size processed: 3 bytes")
 
-	id, found, _ := db.DirByPath(d, filepath.Join(tree, "sub"))
+	id, found, _ := dirByPath(d, filepath.Join(tree, "sub"))
 	if !found {
 		t.Fatal("dir not stored under its absolute path")
 	}
 	var md5 string
 	var size int64
 	var mtime int64
-	err := d.QueryRow("SELECT f.md5, f.filesize, i.mtime FROM instance i JOIN file f ON f.id = i.file_id WHERE i.dir_id = ? AND i.filename = 'a.jpg'", *id).Scan(&md5, &size, &mtime)
+	err := dbaccess.SQL(d).QueryRow("SELECT f.md5, f.filesize, i.mtime FROM instance i JOIN file f ON f.id = i.file_id WHERE i.dir_id = ? AND i.filename = 'a.jpg'", *id).Scan(&md5, &size, &mtime)
 	if err != nil || len(md5) != 32 || size != 3 {
 		t.Fatalf("row: %q %d %v", md5, size, err)
 	}
@@ -173,9 +174,9 @@ func TestScanMD5Collision(t *testing.T) {
 	writeFile(t, filepath.Join(tree, "b.jpg"), "b")
 	// pretend another file shares a.jpg's md5
 	// held by an instance elsewhere, or the post-prune orphan sweep would drop it
-	d.Exec("INSERT INTO file (md5, sha256, filesize) VALUES ('0cc175b9c0f1b6a831c399e269772661', 'other', 1)")
-	other, _ := db.GetOrCreatePath(d, "/elsewhere")
-	d.Exec("INSERT INTO instance (file_id, dir_id, filename, filename_lower, size) SELECT id, ?, 'x', 'x', 1 FROM file WHERE sha256 = 'other'", *other)
+	dbaccess.SQL(d).Exec("INSERT INTO file (md5, sha256, filesize) VALUES ('0cc175b9c0f1b6a831c399e269772661', 'other', 1)")
+	other := createPath(t, d, "/elsewhere")
+	dbaccess.SQL(d).Exec("INSERT INTO instance (file_id, dir_id, filename, filename_lower, size) SELECT id, ?, 'x', 'x', 1 FROM file WHERE sha256 = 'other'", *other)
 	code, out, errOut := h.run("scan", tree)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -191,10 +192,10 @@ func TestScanBackfillsHashes(t *testing.T) {
 	h, d, tree := scanHarness(t)
 	writeFile(t, filepath.Join(tree, "a.jpg"), "\xff\xd8\xff\xda\x00\x02\xff\xd9")
 	h.mustRun("scan", tree)
-	d.Exec("UPDATE file SET sha256_sample = NULL, sha256_noexif_jpeg = NULL")
+	dbaccess.SQL(d).Exec("UPDATE file SET sha256_sample = NULL, sha256_noexif_jpeg = NULL")
 	h.mustRun("scan", "-a", tree)
 	var n int
-	d.QueryRow("SELECT COUNT(*) FROM file WHERE sha256_sample IS NOT NULL AND sha256_noexif_jpeg IS NOT NULL").Scan(&n)
+	dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM file WHERE sha256_sample IS NOT NULL AND sha256_noexif_jpeg IS NOT NULL").Scan(&n)
 	if n != 1 {
 		t.Error("hashes not backfilled")
 	}
@@ -206,10 +207,10 @@ func TestScanRepairsNoExifHash(t *testing.T) {
 	h, d, tree := scanHarness(t)
 	writeFile(t, filepath.Join(tree, "a.jpg"), "\xff\xd8\x00\xff\xda\x00\x02")
 	h.mustRun("scan", tree)
-	d.Exec("UPDATE file SET sha256_noexif_jpeg = 'stale'")
+	dbaccess.SQL(d).Exec("UPDATE file SET sha256_noexif_jpeg = 'stale'")
 	h.mustRun("scan", "-a", tree)
 	var n int
-	d.QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg IS NULL").Scan(&n)
+	dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg IS NULL").Scan(&n)
 	if n != 1 {
 		t.Error("stale no-EXIF hash not cleared")
 	}
@@ -218,7 +219,7 @@ func TestScanRepairsNoExifHash(t *testing.T) {
 	h.mustRun("scan", tree)
 	writeFile(t, filepath.Join(tree, "b.pdf"), "\xff\xd8\xff\xda\x00\x02")
 	h.mustRun("scan", "-a", tree)
-	d.QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg IS NOT NULL").Scan(&n)
+	dbaccess.SQL(d).QueryRow("SELECT COUNT(*) FROM file WHERE sha256_noexif_jpeg IS NOT NULL").Scan(&n)
 	if n != 1 {
 		t.Error("non-JPEG copy cleared the no-EXIF hash")
 	}
@@ -291,7 +292,7 @@ func TestScanPrunes(t *testing.T) {
 	os.Remove(filepath.Join(tree, "full", "z.jpg"))
 	h.mustRun("scan", tree)
 	for _, p := range []string{tree, filepath.Join(tree, "full"), filepath.Join(tree, "empty", "deeper")} {
-		if _, found, _ := db.DirByPath(d, p); !found {
+		if _, found, _ := dirByPath(d, p); !found {
 			t.Errorf("%s not recorded", p)
 		}
 	}

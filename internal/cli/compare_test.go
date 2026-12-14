@@ -6,21 +6,21 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 // --- duplicates ---
 
 func TestDuplicates(t *testing.T) {
 	h, d := findHarness(t)
-	dbtest.AddFile(t, d, "/m/dir1/a.jpg", "same")
-	dbtest.AddFile(t, d, "/m/dir2/b.jpg", "same")
-	dbtest.AddFile(t, d, "/m/dir1/c.jpg", "inner")
-	dbtest.AddFile(t, d, "/m/dir1/sub/d.jpg", "inner")
-	dbtest.AddFile(t, d, "/m/dir3/lonely.jpg", "lonely")
-	dbtest.AddFile(t, d, "/m/dir1/empty.jpg", "") // empty files share a hash but are no duplicates
-	dbtest.AddFile(t, d, "/m/dir2/empty.jpg", "")
+	indextest.AddFile(t, d, "/m/dir1/a.jpg", "same")
+	indextest.AddFile(t, d, "/m/dir2/b.jpg", "same")
+	indextest.AddFile(t, d, "/m/dir1/c.jpg", "inner")
+	indextest.AddFile(t, d, "/m/dir1/sub/d.jpg", "inner")
+	indextest.AddFile(t, d, "/m/dir3/lonely.jpg", "lonely")
+	indextest.AddFile(t, d, "/m/dir1/empty.jpg", "") // empty files share a hash but are no duplicates
+	indextest.AddFile(t, d, "/m/dir2/empty.jpg", "")
 
 	want := "Finding duplicates...\nFound 2 sets of duplicate files:\n\n" +
 		"1. File size: 5 bytes (2 instances)\n     /m/dir1/c.jpg\n     /m/dir1/sub/d.jpg\n\n" +
@@ -57,7 +57,7 @@ func TestDuplicatesErrors(t *testing.T) {
 	}
 	// a path is matched as written: not in the index means an error, before any output
 	dir := t.TempDir()
-	dbtest.AddFile(t, d, filepath.Join(dir, "real", "a.jpg"), "x")
+	indextest.AddFile(t, d, filepath.Join(dir, "real", "a.jpg"), "x")
 	os.MkdirAll(filepath.Join(dir, "real"), 0o755)
 	os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "link"))
 	t.Chdir(dir)
@@ -72,14 +72,14 @@ func TestDuplicatesErrors(t *testing.T) {
 // Names with "; " survive, and waste counts real sizes.
 func TestDuplicatesRowsAndWaste(t *testing.T) {
 	h, d := findHarness(t)
-	dbtest.AddFile(t, d, "/m/a;b; c.jpg", "x")
-	dbtest.AddFile(t, d, "/m/plain.jpg", "x")
+	indextest.AddFile(t, d, "/m/a;b; c.jpg", "x")
+	indextest.AddFile(t, d, "/m/plain.jpg", "x")
 	// two JPEGs with the same image data and different metadata sizes
-	dir, _ := db.GetOrCreatePath(d, "/p")
+	dir := createPath(t, d, "/p")
 	for i, size := range []int64{100, 150} {
-		r, _ := d.Exec("INSERT INTO file (md5, sha256, sha256_noexif_jpeg, filesize) VALUES (?, ?, 'img', ?)", i, i, size)
+		r, _ := dbaccess.SQL(d).Exec("INSERT INTO file (md5, sha256, sha256_noexif_jpeg, filesize) VALUES (?, ?, 'img', ?)", i, i, size)
 		id, _ := r.LastInsertId()
-		d.Exec("INSERT INTO instance (file_id, dir_id, filename, filename_lower, size) VALUES (?, ?, ?, ?, ?)", id, *dir, string(rune('a'+i))+".jpg", string(rune('a'+i))+".jpg", size)
+		dbaccess.SQL(d).Exec("INSERT INTO instance (file_id, dir_id, filename, filename_lower, size) VALUES (?, ?, ?, ?, ?)", id, *dir, string(rune('a'+i))+".jpg", string(rune('a'+i))+".jpg", size)
 	}
 	out := h.mustRun("duplicates")
 	if !strings.Contains(out, "     /m/a;b; c.jpg\n     /m/plain.jpg\n") {

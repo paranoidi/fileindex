@@ -13,11 +13,11 @@ import (
 
 func countNull(t *testing.T, d *db.DB) int {
 	t.Helper()
-	var n int
-	if err := d.QueryRow("SELECT COUNT(*) FROM instance WHERE file_id IS NULL").Scan(&n); err != nil {
+	st, err := d.Stats()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return n
+	return int(st.Unhashed)
 }
 
 // SkipHash indexes files by name only; a later run hashes them without any change.
@@ -29,8 +29,7 @@ func TestSkipHashThenRescanHashes(t *testing.T) {
 	if _, err := scan.Run(ctx, d, []string{tree}, scan.Options{MissingOnly: true, SkipHash: true}, &recorder{}); err != nil {
 		t.Fatal(err)
 	}
-	root, _, _ := db.DirByPath(d, tree)
-	found, err := d.FindByWords("lantern", *root)
+	found, err := d.FindByWords("lantern", tree)
 	if err != nil || len(found) != 1 || found[0].Hashed || found[0].Size != int64(len("orchard/lantern.txt")) {
 		t.Fatalf("FindByWords = %+v, %v", found, err)
 	}
@@ -101,9 +100,8 @@ func TestCancelDuringHashThenRescan(t *testing.T) {
 	if err != nil || !st.Interrupted {
 		t.Fatalf("cancelled run = %+v, %v", st, err)
 	}
-	var n int
-	if err := d.QueryRow("SELECT COUNT(*) FROM instance").Scan(&n); err != nil || n != 5 {
-		t.Fatalf("instances = %d, %v (discovery must be committed)", n, err)
+	if st, err := d.Stats(); err != nil || st.Instances != 5 {
+		t.Fatalf("instances = %d, %v (discovery must be committed)", st.Instances, err)
 	}
 	st, err = scan.Run(context.Background(), d, []string{tree}, opt, &recorder{})
 	if err != nil || st.Interrupted || countNull(t, d) != 0 {

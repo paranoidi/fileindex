@@ -1,4 +1,5 @@
-// Package db holds the schema v15 SQLite index and every query on it.
+// Package db holds the schema v15 SQLite index and every query on it. The connection pool is
+// private: callers use the methods, and no database/sql type is exported (ADR 0005).
 //
 // Read TIMESTAMP columns (created_at, last_seen) as CAST(col AS TEXT): the driver
 // otherwise parses them into time.Time and reformats them. instance.mtime is not
@@ -15,22 +16,23 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 	_ "modernc.org/sqlite"
 )
 
 const SchemaVersion = 15
 
-// Querier is satisfied by *sql.DB and *sql.Tx, so helpers can run inside a caller's transaction.
-type Querier interface {
+// querier is satisfied by *sql.DB and *sql.Tx, so helpers can run inside a caller's transaction.
+type querier interface {
 	Exec(query string, args ...any) (sql.Result, error)
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
 }
 
 type DB struct {
-	*sql.DB         // reads, and single-statement writes
-	w       *sql.DB // write transactions: Begin
-	Path    string
+	sql  *sql.DB // reads, and single-statement writes
+	w    *sql.DB // write transactions: begin
+	Path string
 }
 
 // Open creates the DB's parent dir and opens a pool where every connection has
@@ -46,7 +48,7 @@ type DB struct {
 // readers run during a scan's writes, and busy_timeout makes writers wait
 // their turn instead of failing.
 // Write transactions come from a second pool that opens them with BEGIN IMMEDIATE
-// (see Begin); the embedded pool keeps deferred transactions for reads.
+// (see begin); the read pool keeps deferred transactions for reads.
 // ponytail: path goes into the DSN unescaped, a '?' in the DB path breaks it.
 func Open(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -62,22 +64,22 @@ func Open(path string) (*DB, error) {
 		_ = sdb.Close()
 		return nil, err
 	}
-	return &DB{DB: sdb, w: w, Path: path}, nil
+	return &DB{sql: sdb, w: w, Path: path}, nil
 }
 
-// Begin starts a write transaction with BEGIN IMMEDIATE: it takes the write lock up
+// begin starts a write transaction with BEGIN IMMEDIATE: it takes the write lock up
 // front, where busy_timeout waits for another writer (a scan's batch commit). A
 // deferred transaction that reads first and writes later fails at once with
 // "database is locked" when another connection committed in between, since its
 // snapshot is stale and SQLite cannot upgrade it. Read-only transactions use
-// d.DB.Begin.
-func (d *DB) Begin() (*sql.Tx, error) {
+// d.sql.Begin.
+func (d *DB) begin() (*sql.Tx, error) {
 	return d.w.Begin()
 }
 
 // Close closes both pools.
 func (d *DB) Close() error {
-	return errors.Join(d.w.Close(), d.DB.Close())
+	return errors.Join(d.w.Close(), d.sql.Close())
 }
 
 var schema = `
@@ -286,7 +288,7 @@ INSERT INTO schema_version (version) VALUES (10);
 // content tags, unhashed ones pending tags. Every empty file is the same content,
 // so a tag on one is dropped, its path printed first.
 func (d *DB) migrateV10(w io.Writer) error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -352,7 +354,7 @@ WHERE NOT EXISTS (SELECT 1 FROM file_tag ft WHERE ft.tag_id = ct.tag_id AND ft.i
 // renamed where it still has its old name, and every stored value is cleared, as
 // none of them is a sample. Fast-hashed instances become plain unhashed ones.
 func (d *DB) migrateV11() error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -423,7 +425,7 @@ ALTER TABLE instance_new RENAME TO instance;
 // already be on it: only Upgrade migrates. Init and Upgrade are the only places
 // that change the journal mode or the schema.
 func (d *DB) Init() error {
-	if _, err := d.Exec("PRAGMA journal_mode = WAL"); err != nil {
+	if _, err := d.sql.Exec("PRAGMA journal_mode = WAL"); err != nil {
 		return err
 	}
 	exists, err := d.hasTable("schema_version")
@@ -443,7 +445,7 @@ func (d *DB) Upgrade(w io.Writer) error {
 	if err := d.RequireSchema(); err != ErrOutdatedSchema {
 		return err
 	}
-	if _, err := d.Exec("PRAGMA journal_mode = WAL"); err != nil {
+	if _, err := d.sql.Exec("PRAGMA journal_mode = WAL"); err != nil {
 		return err
 	}
 	v, err := d.version()
@@ -582,7 +584,7 @@ func parseOldMtime(s string) any {
 
 // migrateV13 adds dir.unhashed_below and counts it.
 func (d *DB) migrateV13() error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -632,7 +634,7 @@ func (d *DB) upgradeToV10(w io.Writer, v int64) error {
 }
 
 func (d *DB) execTx(ddl string) error {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return err
 	}
@@ -645,13 +647,13 @@ func (d *DB) execTx(ddl string) error {
 
 func (d *DB) version() (sql.NullInt64, error) {
 	var v sql.NullInt64
-	err := d.QueryRow("SELECT MAX(version) FROM schema_version").Scan(&v)
+	err := d.sql.QueryRow("SELECT MAX(version) FROM schema_version").Scan(&v)
 	return v, err
 }
 
 func (d *DB) hasTable(name string) (bool, error) {
 	var n int
-	err := d.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&n)
+	err := d.sql.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&n)
 	return n > 0, err
 }
 
@@ -701,7 +703,7 @@ func (d *DB) Stats() (Stats, error) {
 		{`SELECT COUNT(*) FROM (SELECT file_id FROM instance WHERE file_id IS NOT NULL GROUP BY file_id HAVING COUNT(*) > 1) c
 JOIN file f ON f.id = c.file_id WHERE f.filesize > 0`, &s.DuplicateFiles},
 	} {
-		if err := d.QueryRow(q.sql).Scan(q.dst); err != nil {
+		if err := d.sql.QueryRow(q.sql).Scan(q.dst); err != nil {
 			return s, err
 		}
 	}
@@ -715,13 +717,13 @@ JOIN file f ON f.id = c.file_id WHERE f.filesize > 0`, &s.DuplicateFiles},
 }
 
 func (d *DB) Vacuum() error {
-	_, err := d.Exec("VACUUM")
+	_, err := d.sql.Exec("VACUUM")
 	return err
 }
 
 // DeleteOrphanedFiles deletes every file row no instance references, across the whole DB.
 func (d *DB) DeleteOrphanedFiles() (int64, error) {
-	tx, err := d.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return 0, err
 	}
@@ -743,11 +745,17 @@ func (d *DB) DeleteOrphanedFiles() (int64, error) {
 // markGone stamps the content tags whose content lost its last file row, after
 // deleted file rows were deleted. It looks at each content tag once, so it suits
 // sweeps; RemoveInstance stamps its one sha256 directly.
-func markGone(q Querier, deleted int64) error {
+func markGone(q querier, deleted int64) error {
 	if deleted == 0 {
 		return nil
 	}
 	_, err := q.Exec(`UPDATE content_tag SET gone_at = CURRENT_TIMESTAMP WHERE gone_at IS NULL
 AND NOT EXISTS (SELECT 1 FROM file f WHERE f.sha256 = content_tag.sha256)`)
 	return err
+}
+
+func init() {
+	dbaccess.SQL = func(d any) *sql.DB { return d.(*DB).sql }
+	dbaccess.Write = func(d any) *sql.DB { return d.(*DB).w }
+	dbaccess.DirID = func(d any, path string) (int64, bool, error) { return d.(*DB).dirID(path) }
 }

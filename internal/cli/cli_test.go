@@ -9,7 +9,8 @@ import (
 	"testing"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 // harness runs fileindex in-process against a temporary HOME.
@@ -87,10 +88,8 @@ func TestUsageErrorsExit2(t *testing.T) {
 
 func TestInitSchemaVersionMismatch(t *testing.T) {
 	h := newHarness(t)
-	d := dbtest.Init(t, h.dbPath())
-	if _, err := d.Exec("INSERT INTO schema_version (version) VALUES (?)", db.SchemaVersion+1); err != nil {
-		t.Fatal(err)
-	}
+	d := indextest.Init(t, h.dbPath())
+	indextest.SetSchemaVersion(t, d, db.SchemaVersion+1)
 	code, _, errOut := h.run("init")
 	if code != 1 || errOut != "Error: "+db.ErrNewerSchema.Error()+"\n" {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
@@ -100,9 +99,9 @@ func TestInitSchemaVersionMismatch(t *testing.T) {
 // init never migrates: an outdated DB is left for upgrade-db.
 func TestInitRefusesOutdatedThenUpgradeDB(t *testing.T) {
 	h := newHarness(t)
-	d := dbtest.Init(t, h.dbPath())
-	for _, q := range []string{dbtest.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)"} {
-		if _, err := d.Exec(q); err != nil {
+	d := indextest.Init(t, h.dbPath())
+	for _, q := range []string{dbaccess.FileTagsV10, "DROP INDEX idx_instance_fast", "ALTER TABLE instance DROP COLUMN sha256_8kb", "DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (8)"} {
+		if _, err := dbaccess.SQL(d).Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -128,9 +127,9 @@ func TestUpgradeDBBeforeInit(t *testing.T) {
 
 func TestUpgradeDBTooOld(t *testing.T) {
 	h := newHarness(t)
-	d := dbtest.Init(t, h.dbPath())
+	d := indextest.Init(t, h.dbPath())
 	for _, q := range []string{"DELETE FROM schema_version", "INSERT INTO schema_version (version) VALUES (5)"} {
-		if _, err := d.Exec(q); err != nil {
+		if _, err := dbaccess.SQL(d).Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -141,10 +140,10 @@ func TestUpgradeDBTooOld(t *testing.T) {
 
 func TestStats(t *testing.T) {
 	h := newHarness(t)
-	d := dbtest.Init(t, h.dbPath())
-	dbtest.AddFile(t, d, "/m/a/x.jpg", "hello")
-	dbtest.AddFile(t, d, "/m/b/x.jpg", "hello")
-	dbtest.AddFile(t, d, "/m/b/y.jpg", strings.Repeat("z", 2048))
+	d := indextest.Init(t, h.dbPath())
+	indextest.AddFile(t, d, "/m/a/x.jpg", "hello")
+	indextest.AddFile(t, d, "/m/b/x.jpg", "hello")
+	indextest.AddFile(t, d, "/m/b/y.jpg", strings.Repeat("z", 2048))
 
 	out := h.mustRun("stats")
 	want := "Directories: 4\nFiles: 2\nInstances: 3\nTotal size: 2.00 KiB\nDuplicate files: 1\nDatabase size: "
@@ -155,8 +154,8 @@ func TestStats(t *testing.T) {
 
 func TestStatsCountsWAL(t *testing.T) {
 	h := newHarness(t)
-	d := dbtest.Init(t, h.dbPath())
-	dbtest.AddFile(t, d, "/m/x.jpg", "hello") // d stays open, so the WAL is not checkpointed away
+	d := indextest.Init(t, h.dbPath())
+	indextest.AddFile(t, d, "/m/x.jpg", "hello") // d stays open, so the WAL is not checkpointed away
 	main, _ := os.Stat(h.dbPath())
 	wal, err := os.Stat(h.dbPath() + "-wal")
 	if err != nil || wal.Size() == 0 {

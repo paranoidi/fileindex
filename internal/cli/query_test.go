@@ -11,14 +11,15 @@ import (
 	"testing"
 
 	"github.com/paranoidi/fileindex/db"
-	"github.com/paranoidi/fileindex/internal/dbtest"
+	"github.com/paranoidi/fileindex/indextest"
+	"github.com/paranoidi/fileindex/internal/dbaccess"
 )
 
 // --- find ---
 
 func findHarness(t *testing.T) (*harness, *db.DB) {
 	h := newHarness(t)
-	return h, dbtest.Init(t, h.dbPath())
+	return h, indextest.Init(t, h.dbPath())
 }
 
 func TestFind(t *testing.T) {
@@ -27,9 +28,9 @@ func TestFind(t *testing.T) {
 		"/m/test.txt", "/m/Test2.TXT", "/m/a.jpg", "/m/b.jpg", "/m/sub/nested.txt",
 		"/m/test1.txt", "/m/test22.txt", "/m/IMG_1.jpg", "/m/IMGx1.jpg", "/m/50%.jpg", "/m/äx.jpg",
 	} {
-		dbtest.AddFile(t, d, p, p)
+		indextest.AddFile(t, d, p, p)
 	}
-	db.GetOrCreatePath(d, "/m/TestDir")
+	d.RecordDirs([]string{"/m/TestDir"})
 
 	for _, c := range []struct {
 		args []string
@@ -59,7 +60,7 @@ func TestFind(t *testing.T) {
 	}
 
 	// files come before dirs
-	db.GetOrCreatePath(d, "/m/a.jpg.d")
+	d.RecordDirs([]string{"/m/a.jpg.d"})
 	if out := h.mustRun("find", "a.jpg*", "/m"); out != "/m/a.jpg\n/m/a.jpg.d/\n" {
 		t.Errorf("order: %q", out)
 	}
@@ -68,9 +69,9 @@ func TestFind(t *testing.T) {
 func TestFindWords(t *testing.T) {
 	h, d := findHarness(t)
 	for _, p := range []string{"/m/Holiday_Beach 2024.jpg", "/m/sub/holiday-snow.png", "/m/Café menu.pdf", "/m/screenshot.png"} {
-		dbtest.AddFile(t, d, p, p)
+		indextest.AddFile(t, d, p, p)
 	}
-	db.GetOrCreatePath(d, "/m/holiday") // dirs are not word-indexed
+	d.RecordDirs([]string{"/m/holiday"}) // dirs are not word-indexed
 	for _, c := range []struct {
 		args []string
 		want string
@@ -98,10 +99,10 @@ func TestFindWords(t *testing.T) {
 
 func TestFindOutdatedSchema(t *testing.T) {
 	h, d := findHarness(t)
-	if _, err := d.Exec("INSERT INTO schema_version (version) VALUES (6)"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("INSERT INTO schema_version (version) VALUES (6)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec("DELETE FROM schema_version WHERE version = 15"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("DELETE FROM schema_version WHERE version = 15"); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, errOut := h.run("find", "*", "/m"); code != 1 || !strings.Contains(errOut, "run `fileindex upgrade-db`") {
@@ -111,7 +112,7 @@ func TestFindOutdatedSchema(t *testing.T) {
 
 func TestFindErrors(t *testing.T) {
 	h, d := findHarness(t)
-	dbtest.AddFile(t, d, "/m/a.jpg", "a")
+	indextest.AddFile(t, d, "/m/a.jpg", "a")
 	code, _, errOut := h.run("find", "zzz", "/m")
 	if code != 1 || errOut != "No matches found for pattern 'zzz' in /m\n" {
 		t.Errorf("no match: exit %d, %q", code, errOut)
@@ -128,13 +129,13 @@ func TestFindVerifyDetails(t *testing.T) {
 	h, d := findHarness(t)
 	tree := t.TempDir()
 	writeFile(t, filepath.Join(tree, "here.jpg"), "abc")
-	dbtest.AddFile(t, d, filepath.Join(tree, "here.jpg"), "abc")
-	dbtest.AddFile(t, d, filepath.Join(tree, "gone.jpg"), "x")
+	indextest.AddFile(t, d, filepath.Join(tree, "here.jpg"), "abc")
+	indextest.AddFile(t, d, filepath.Join(tree, "gone.jpg"), "x")
 
 	if out := h.mustRun("find", "*.jpg", tree, "--verify"); out != "✘ "+tree+"/gone.jpg\n"+tree+"/here.jpg\n" {
 		t.Errorf("verify: %q", out)
 	}
-	want := "Found 1 match(es):\n\n✔ " + tree + "/here.jpg\n  Type: file\n  Size: 3 bytes\n  Modified: " + dbtest.MtimeText + "\n\n"
+	want := "Found 1 match(es):\n\n✔ " + tree + "/here.jpg\n  Type: file\n  Size: 3 bytes\n  Modified: " + indextest.MtimeText + "\n\n"
 	if out := h.mustRun("find", "here.jpg", tree, "--verify", "--details"); out != want {
 		t.Errorf("details: got %q want %q", out, want)
 	}
@@ -148,8 +149,8 @@ func sha256Of(b []byte) []byte                   { s := sha256.Sum256(b); return
 
 func TestMatchByHash(t *testing.T) {
 	h, d := findHarness(t)
-	dbtest.AddFile(t, d, "/m/b.jpg", "content")
-	dbtest.AddFile(t, d, "/m/a.jpg", "content")
+	indextest.AddFile(t, d, "/m/b.jpg", "content")
+	indextest.AddFile(t, d, "/m/a.jpg", "content")
 	for _, hash := range []string{sum(md5Of, "content"), sum(sha256Of, "content")} {
 		if out := h.mustRun("match", "--hash", hash); out != "/m/a.jpg\n/m/b.jpg\n" {
 			t.Errorf("--hash %s: %q", hash, out)
@@ -171,7 +172,7 @@ func TestMatchByHash(t *testing.T) {
 	}
 	out = h.mustRun("match", "--hash", sum(md5Of, "content"), "--details")
 	if !strings.HasPrefix(out, "Found 2 file instance(s):\n\nFile: /m/a.jpg\nSize: 7 bytes\nMD5: ") ||
-		!strings.Contains(out, "Modified: "+dbtest.MtimeText+"\n") {
+		!strings.Contains(out, "Modified: "+indextest.MtimeText+"\n") {
 		t.Errorf("--details: %q", out)
 	}
 }
@@ -288,8 +289,8 @@ func TestLs(t *testing.T) {
 	writeFile(t, filepath.Join(tree, "sub", "x.jpg"), "x")
 	h.mustRun("scan", tree)
 	h.mustRun("tag", filepath.Join(tree, "a.jpg"), "red", "blue")
-	sub, _, _ := db.DirByPath(d, filepath.Join(tree, "sub"))
-	d.Exec("INSERT INTO dir_tag (tag_id, dir_id) SELECT id, ? FROM tag WHERE name = 'red'", *sub)
+	sub, _, _ := dirByPath(d, filepath.Join(tree, "sub"))
+	dbaccess.SQL(d).Exec("INSERT INTO dir_tag (tag_id, dir_id) SELECT id, ? FROM tag WHERE name = 'red'", *sub)
 
 	fi, _ := os.Stat(filepath.Join(tree, "a.jpg"))
 	mtime := fi.ModTime().Local().Format("2006-01-02 15:04:05")
