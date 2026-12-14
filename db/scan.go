@@ -16,37 +16,27 @@ import (
 	"time"
 )
 
-// FormatMtime renders a file mtime as the index stores it:
-// naive local time, microseconds, the fraction left out when it is zero.
-// Microseconds come from float seconds, the fraction rounded half-to-even.
-func FormatMtime(t time.Time) string {
-	secs, frac := math.Modf(float64(t.Unix()) + float64(t.Nanosecond())*1e-9)
-	us := int64(math.RoundToEven(frac * 1e6))
-	if us >= 1e6 {
-		secs, us = secs+1, us-1e6
-	} else if us < 0 {
-		secs, us = secs-1, us+1e6
+// MtimeNanos is the mtime as the index stores it: Unix nanoseconds, an absolute
+// instant with no zone. Instants outside int64 range (about 1678 to 2262) saturate
+// to math.MinInt64 / math.MaxInt64; writes and comparisons both go through it, so
+// equality stays consistent.
+func MtimeNanos(t time.Time) int64 {
+	n := t.UnixNano() // wraps out of range, which the round trip detects
+	if time.Unix(0, n).Equal(t) {
+		return n
 	}
-	local := time.Unix(int64(secs), 0).Local()
-	if us != 0 {
-		return local.Format("2006-01-02 15:04:05") + fmt.Sprintf(".%06d", us)
+	if t.Before(time.Unix(0, 0)) {
+		return math.MinInt64
 	}
-	return local.Format("2006-01-02 15:04:05")
+	return math.MaxInt64
 }
 
-// SameMtime compares a stored mtime with a file's, allowing 1µs because
-// FormatMtime rounds float seconds where time.Time truncates.
-func SameMtime(stored string, t time.Time) bool {
-	layout := "2006-01-02 15:04:05"
-	if len(stored) > len(layout) {
-		layout += ".000000"
+// MtimeTime is the instant of a stored mtime, the zero time when NULL.
+func MtimeTime(n sql.NullInt64) time.Time {
+	if !n.Valid {
+		return time.Time{}
 	}
-	s, err := time.ParseInLocation(layout, stored, time.Local)
-	if err != nil {
-		return false
-	}
-	d := s.Sub(t.Truncate(time.Microsecond))
-	return d >= -time.Microsecond && d <= time.Microsecond
+	return time.Unix(0, n.Int64)
 }
 
 // ScannedFile is one hashed file ready to record. Dir is absolute and resolved.
@@ -60,20 +50,29 @@ type ScannedFile struct {
 
 func (f ScannedFile) Path() string { return filepath.Join(f.Dir, f.Name) }
 
-// Recorded is the size and stored mtime ("" when NULL) of an indexed instance;
-// Hashed is false while the instance waits to be hashed, and Fast is true once
-// its sample is hashed.
+// Recorded is the size and stored mtime (Unix nanoseconds, NULL when unknown) of
+// an indexed instance; Hashed is false while the instance waits to be hashed, and
+// Fast is true once its sample is hashed.
 type Recorded struct {
 	Size   int64
-	Mtime  string
+	Mtime  sql.NullInt64
 	Hashed bool
 	Fast   bool
+}
+
+// recordedAt is the Recorded for a size and mtime, NULL mtime when t is the zero time.
+func recordedAt(size int64, t time.Time) Recorded {
+	r := Recorded{Size: size}
+	if !t.IsZero() {
+		r.Mtime = sql.NullInt64{Int64: MtimeNanos(t), Valid: true}
+	}
+	return r
 }
 
 // Same reports whether the file still has the recorded size and mtime,
 // whether or not it is hashed.
 func (r Recorded) Same(size int64, mtime time.Time) bool {
-	return r.Size == size && r.Mtime != "" && SameMtime(r.Mtime, mtime)
+	return r.Size == size && r.Mtime.Valid && r.Mtime.Int64 == MtimeNanos(mtime)
 }
 
 // Unchanged reports whether the instance is hashed and the file still has the
@@ -109,7 +108,7 @@ func (d *DB) NewDirLister() (*DirLister, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, err := d.Prepare(`SELECT filename, size, COALESCE(CAST(mtime AS TEXT), ''), file_id IS NOT NULL, sha256_sample IS NOT NULL
+	files, err := d.Prepare(`SELECT filename, size, mtime, file_id IS NOT NULL, sha256_sample IS NOT NULL
 FROM instance WHERE dir_id = ?`)
 	if err != nil {
 		_ = child.Close()
@@ -218,7 +217,7 @@ func (d *DB) CommitDiscovered(files []DiscoveredFile, dirs []string) (BatchResul
 			}
 			dirIDs[f.Dir] = dirID
 		}
-		mtime := FormatMtime(f.Mtime)
+		mtime := MtimeNanos(f.Mtime)
 		var instID int64
 		var hashed bool
 		err := q.QueryRow("SELECT id, file_id IS NOT NULL FROM instance WHERE dir_id IS ? AND filename = ?", dirID, f.Name).Scan(&instID, &hashed)
@@ -465,7 +464,7 @@ func (d *DB) CommitScanBatch(files []ScannedFile) (BatchResult, error) {
 			}
 			// A file_id means a full hash landed first; a fast hash must not sit beside it.
 			if _, err := q.Exec("UPDATE instance SET sha256_sample = ?, size = ?, mtime = ?, last_seen = CURRENT_TIMESTAMP WHERE dir_id IS ? AND filename = ? AND file_id IS NULL",
-				f.Sample, f.Size, FormatMtime(f.Mtime), dirID, f.Name); err != nil {
+				f.Sample, f.Size, MtimeNanos(f.Mtime), dirID, f.Name); err != nil {
 				return res, err
 			}
 			continue
@@ -502,7 +501,7 @@ sha256_noexif_jpeg = CASE WHEN ? THEN ? ELSE sha256_noexif_jpeg END WHERE id = ?
 		if err != nil {
 			return res, err
 		}
-		mtime := FormatMtime(f.Mtime)
+		mtime := MtimeNanos(f.Mtime)
 		var instID int64
 		var unhashed bool
 		err = q.QueryRow("SELECT id, file_id IS NULL FROM instance WHERE dir_id IS ? AND filename = ?", dirID, f.Name).Scan(&instID, &unhashed)

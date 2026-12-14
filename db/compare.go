@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 // Entry is one instance under a dir, for diff and filesystem checks.
@@ -17,14 +18,21 @@ type Entry struct {
 	IsJPEG  bool // has a sha256_noexif_jpeg
 	Hashed  bool // false while the instance waits to be hashed; the hash fields are then empty
 	Size    int64
-	Mtime   string // as stored, "" when NULL; Recorded{Size, Mtime}.Unchanged compares it with a file
+	Mtime   time.Time // zero when NULL; Entry.Recorded compares it with a file
+}
+
+// Recorded is the entry's size and mtime for comparing with a file.
+func (e Entry) Recorded() Recorded {
+	r := recordedAt(e.Size, e.Mtime)
+	r.Hashed = e.Hashed
+	return r
 }
 
 // FilesUnder lists the instances directly in dir id, or in its whole tree with
 // recursive, sorted by path.
 func (d *DB) FilesUnder(id int64, recursive bool) ([]Entry, error) {
 	q := `SELECT i.dir_id, i.filename, COALESCE(f.sha256_noexif_jpeg, f.sha256, ''), COALESCE(f.sha256, ''), COALESCE(f.md5, ''),
-COALESCE(f.sha256_noexif_jpeg IS NOT NULL, 0), i.size, COALESCE(CAST(i.mtime AS TEXT), ''), i.file_id IS NOT NULL
+COALESCE(f.sha256_noexif_jpeg IS NOT NULL, 0), i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i LEFT JOIN file f ON i.file_id = f.id `
 	if recursive {
 		q = treeCTE + q + "WHERE i.dir_id IN (SELECT id FROM dir_tree)"
@@ -40,10 +48,12 @@ FROM instance i LEFT JOIN file f ON i.file_id = f.id `
 	for rows.Next() {
 		var e Entry
 		var dir int64
-		if err := rows.Scan(&dir, &e.Path, &e.Content, &e.SHA256, &e.MD5, &e.IsJPEG, &e.Size, &e.Mtime, &e.Hashed); err != nil {
+		var mtime sql.NullInt64
+		if err := rows.Scan(&dir, &e.Path, &e.Content, &e.SHA256, &e.MD5, &e.IsJPEG, &e.Size, &mtime, &e.Hashed); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		e.Mtime = MtimeTime(mtime)
 		out = append(out, e)
 		dirs = append(dirs, dir)
 	}
@@ -275,20 +285,29 @@ func (d *DB) dupGroups(query string, filter []int64, within bool, args ...any) (
 type FileRecord struct {
 	MD5, SHA256 string // empty while Hashed is false
 	Hashed      bool
-	Mtime       string // as stored, empty if unset
+	Mtime       time.Time // zero if unset
 	Size        int64
+}
+
+// Recorded is the record's size and mtime for comparing with a file.
+func (r FileRecord) Recorded() Recorded {
+	rec := recordedAt(r.Size, r.Mtime)
+	rec.Hashed = r.Hashed
+	return rec
 }
 
 // FileInfo looks up the instance at an absolute file path.
 func (d *DB) FileInfo(path string) (FileRecord, bool, error) {
 	var r FileRecord
+	var mtime sql.NullInt64
 	dirID, found, err := DirByPath(d, filepath.Dir(path))
 	if err != nil || !found {
 		return r, false, err
 	}
-	err = d.QueryRow(`SELECT COALESCE(f.md5, ''), COALESCE(f.sha256, ''), i.file_id IS NOT NULL, i.size, COALESCE(CAST(i.mtime AS TEXT), '')
+	err = d.QueryRow(`SELECT COALESCE(f.md5, ''), COALESCE(f.sha256, ''), i.file_id IS NOT NULL, i.size, i.mtime
 FROM instance i LEFT JOIN file f ON i.file_id = f.id
-WHERE i.dir_id = ? AND i.filename = ?`, *dirID, filepath.Base(path)).Scan(&r.MD5, &r.SHA256, &r.Hashed, &r.Size, &r.Mtime)
+WHERE i.dir_id = ? AND i.filename = ?`, *dirID, filepath.Base(path)).Scan(&r.MD5, &r.SHA256, &r.Hashed, &r.Size, &mtime)
+	r.Mtime = MtimeTime(mtime)
 	if err == sql.ErrNoRows {
 		return r, false, nil
 	}

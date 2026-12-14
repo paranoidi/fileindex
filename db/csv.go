@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"strings"
+	"time"
 )
 
 // ExportHeader is the CSV header; one row per instance, file columns repeated.
@@ -10,10 +11,10 @@ var ExportHeader = []string{"md5", "sha256", "sha256_noexif_jpeg", "sha256_sampl
 	"file_created_at", "file_last_seen", "path", "filename", "mtime", "instance_created_at", "instance_last_seen"}
 
 // ExportRows calls fn with every instance as a row in ExportHeader order, sorted
-// by md5, dir id, filename. Unhashed instances have no md5 and are left out. NULL is "". Timestamps are the stored text.
+// by md5, dir id, filename. Unhashed instances have no md5 and are left out. NULL is "". mtime is RFC 3339 with nanoseconds in UTC; the other timestamps are the stored text.
 func (d *DB) ExportRows(fn func([]string) error) error {
 	rows, err := d.Query(`SELECT f.md5, f.sha256, f.sha256_noexif_jpeg, f.sha256_sample, f.filesize,
-CAST(f.created_at AS TEXT), CAST(f.last_seen AS TEXT), i.dir_id, i.filename, CAST(i.mtime AS TEXT),
+CAST(f.created_at AS TEXT), CAST(f.last_seen AS TEXT), i.dir_id, i.filename, i.mtime,
 CAST(i.created_at AS TEXT), CAST(i.last_seen AS TEXT)
 FROM file f JOIN instance i ON f.id = i.file_id
 ORDER BY f.md5, i.dir_id, i.filename`)
@@ -28,8 +29,12 @@ ORDER BY f.md5, i.dir_id, i.filename`)
 	for rows.Next() {
 		var v [12]sql.NullString
 		var dir int64
-		if err := rows.Scan(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &dir, &v[8], &v[9], &v[10], &v[11]); err != nil {
+		var mtime sql.NullInt64
+		if err := rows.Scan(&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &dir, &v[8], &mtime, &v[10], &v[11]); err != nil {
 			return err
+		}
+		if mtime.Valid {
+			v[9] = sql.NullString{String: time.Unix(0, mtime.Int64).UTC().Format(time.RFC3339Nano), Valid: true}
 		}
 		p, err := paths.dir(d, dir)
 		if err != nil {
@@ -47,12 +52,13 @@ ORDER BY f.md5, i.dir_id, i.filename`)
 	return rows.Err()
 }
 
-// ImportRow is one validated CSV row; "" means empty.
+// ImportRow is one validated CSV row; "" means empty. Mtime is Unix nanoseconds, NULL when empty.
 type ImportRow struct {
 	MD5, SHA256, NoExifJPEG, Sample string
 	Size                            int64
 	FileCreated, FileLastSeen       string
-	Path, Filename, Mtime           string
+	Path, Filename                  string
+	Mtime                           sql.NullInt64
 	InstCreated, InstLastSeen       string
 }
 
@@ -126,7 +132,7 @@ func (d *DB) ImportBatch(rows []ImportRow) (files, instances int, err error) {
 		case sql.ErrNoRows:
 			_, err = insertOmittingEmpty(tx, "instance",
 				[]string{"file_id", "dir_id", "filename", "filename_lower", "size", "mtime"},
-				[]any{fileID, dirID, r.Filename, Lower(r.Filename), r.Size, nullIfEmpty(r.Mtime)},
+				[]any{fileID, dirID, r.Filename, Lower(r.Filename), r.Size, r.Mtime},
 				map[string]string{"created_at": r.InstCreated, "last_seen": r.InstLastSeen})
 			instances++
 		case nil:
@@ -134,7 +140,7 @@ func (d *DB) ImportBatch(rows []ImportRow) (files, instances int, err error) {
 				deltas.add(dirID, -1)
 			}
 			_, err = tx.Exec("UPDATE instance SET file_id = ?, size = ?, mtime = ?, last_seen = COALESCE(?, last_seen) WHERE id = ?",
-				fileID, r.Size, nullIfEmpty(r.Mtime), nullIfEmpty(r.InstLastSeen), instID)
+				fileID, r.Size, r.Mtime, nullIfEmpty(r.InstLastSeen), instID)
 		}
 		if err != nil {
 			return 0, 0, err

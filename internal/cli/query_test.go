@@ -101,7 +101,7 @@ func TestFindOutdatedSchema(t *testing.T) {
 	if _, err := d.Exec("INSERT INTO schema_version (version) VALUES (6)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec("DELETE FROM schema_version WHERE version = 14"); err != nil {
+	if _, err := d.Exec("DELETE FROM schema_version WHERE version = 15"); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, errOut := h.run("find", "*", "/m"); code != 1 || !strings.Contains(errOut, "run `fileindex upgrade-db`") {
@@ -134,7 +134,7 @@ func TestFindVerifyDetails(t *testing.T) {
 	if out := h.mustRun("find", "*.jpg", tree, "--verify"); out != "✘ "+tree+"/gone.jpg\n"+tree+"/here.jpg\n" {
 		t.Errorf("verify: %q", out)
 	}
-	want := "Found 1 match(es):\n\n✔ " + tree + "/here.jpg\n  Type: file\n  Size: 3 bytes\n  Modified: " + dbtest.Mtime + "\n\n"
+	want := "Found 1 match(es):\n\n✔ " + tree + "/here.jpg\n  Type: file\n  Size: 3 bytes\n  Modified: " + dbtest.MtimeText + "\n\n"
 	if out := h.mustRun("find", "here.jpg", tree, "--verify", "--details"); out != want {
 		t.Errorf("details: got %q want %q", out, want)
 	}
@@ -171,7 +171,7 @@ func TestMatchByHash(t *testing.T) {
 	}
 	out = h.mustRun("match", "--hash", sum(md5Of, "content"), "--details")
 	if !strings.HasPrefix(out, "Found 2 file instance(s):\n\nFile: /m/a.jpg\nSize: 7 bytes\nMD5: ") ||
-		!strings.Contains(out, "Modified: "+dbtest.Mtime+"\n") {
+		!strings.Contains(out, "Modified: "+dbtest.MtimeText+"\n") {
 		t.Errorf("--details: %q", out)
 	}
 }
@@ -292,7 +292,7 @@ func TestLs(t *testing.T) {
 	d.Exec("INSERT INTO dir_tag (tag_id, dir_id) SELECT id, ? FROM tag WHERE name = 'red'", *sub)
 
 	fi, _ := os.Stat(filepath.Join(tree, "a.jpg"))
-	mtime := db.FormatMtime(fi.ModTime())
+	mtime := fi.ModTime().Local().Format("2006-01-02 15:04:05")
 	want := "Contents of " + tree + ":\n\nDirectories:\n  sub/ #red\n\nFiles:\n" +
 		"  a.jpg                                       3 bytes  " + mtime + " #blue #red\n" +
 		"\nTotal: 1 file(s), 3 bytes\n"

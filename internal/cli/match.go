@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -105,8 +106,8 @@ func (a *app) matchHash(d *db.DB, h string, o matchOpts) error {
 		if r.Sample != "" {
 			fmt.Fprintf(w, "SHA256 (sample): %s\n", r.Sample)
 		}
-		if r.Mtime != "" {
-			fmt.Fprintf(w, "Modified: %s\n", r.Mtime)
+		if !r.Mtime.IsZero() {
+			fmt.Fprintf(w, "Modified: %s\n", displayMtime(r.Mtime))
 		}
 		fmt.Fprintln(w)
 	}
@@ -268,4 +269,9 @@ func (a *app) matchDir(d *db.DB, dir string, o matchOpts) error {
 		return exitCode(1)
 	}
 	return nil
+}
+
+// displayMtime renders a stored mtime in the local zone, to the second.
+func displayMtime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04:05")
 }

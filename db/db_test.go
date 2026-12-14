@@ -3,10 +3,12 @@ package db_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -265,24 +267,132 @@ func TestForeignKeysOn(t *testing.T) {
 	}
 }
 
-func TestFormatMtime(t *testing.T) {
-	loc := time.Local
-	if got := db.FormatMtime(time.Date(2024, 1, 2, 3, 4, 5, 0, loc)); got != "2024-01-02 03:04:05" {
-		t.Errorf("whole second: %q", got)
+func TestMtimeNanos(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in   time.Time
+		want int64
+	}{
+		"epoch":       {time.Unix(0, 0), 0},
+		"nanosecond":  {time.Unix(1700000000, 123456789), 1700000000123456789},
+		"before 1970": {time.Unix(-5, 250), -5*1_000_000_000 + 250},
+		"max":         {time.Unix(0, math.MaxInt64), math.MaxInt64},
+		"min":         {time.Unix(0, math.MinInt64), math.MinInt64},
+		"min edge":    {time.Unix(-9223372037, 200000000), math.MinInt64 + 54775808},
+		"below edge":  {time.Unix(-9223372037, 100000000), math.MinInt64},
+		"max edge":    {time.Unix(9223372036, 854775807), math.MaxInt64},
+		"above edge":  {time.Unix(9223372036, 854775808), math.MaxInt64},
+		"year 3000":   {time.Date(3000, 1, 1, 0, 0, 0, 5, time.UTC), math.MaxInt64},
+		"year 1000":   {time.Date(1000, 1, 1, 0, 0, 0, 5, time.UTC), math.MinInt64},
+		"year 1":      {time.Time{}, math.MinInt64},
+	} {
+		if got := db.MtimeNanos(tc.in); got != tc.want {
+			t.Errorf("%s: MtimeNanos = %d, want %d", name, got, tc.want)
+		}
 	}
-	ts := time.Date(2025, 10, 30, 22, 34, 21, 81074999, loc)
-	if got := db.FormatMtime(ts); got != "2025-10-30 22:34:21.081075" { // rounded half-to-even
-		t.Errorf("fraction: %q", got)
+	// the zone does not matter, only the instant
+	if db.MtimeNanos(time.Date(2024, 1, 2, 3, 4, 5, 6, time.FixedZone("x", 7200))) != db.MtimeNanos(time.Date(2024, 1, 2, 1, 4, 5, 6, time.UTC)) {
+		t.Error("same instant, different nanos")
 	}
-	if got := db.FormatMtime(time.Date(2025, 10, 30, 22, 34, 21, 81074400, loc)); got != "2025-10-30 22:34:21.081074" {
-		t.Errorf("round down: %q", got)
+}
+
+// localZone makes loc the process's local zone for the test.
+func localZone(t *testing.T, name string) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Skip("no tzdata:", err)
 	}
-	if !db.SameMtime("2025-10-30 22:34:21.081075", ts) || !db.SameMtime("2025-10-30 22:34:21.081074", ts) {
-		t.Error("SameMtime should allow 1µs")
+	old := time.Local
+	time.Local = loc
+	t.Cleanup(func() { time.Local = old })
+	return loc
+}
+
+// During a DST fall-back the wall clock repeats; both occurrences of 03:30
+// must still be recognised as the recorded mtime.
+func TestSameMtimeAcrossDSTFallBack(t *testing.T) {
+	loc := localZone(t, "Europe/Helsinki")
+	d := dbtest.New(t)
+	first := time.Date(2026, 10, 25, 0, 30, 0, 123456789, time.UTC) // 03:30 EEST
+	second := first.Add(time.Hour)                                  // 03:30 EET
+	if first.In(loc).Format("15:04") != second.In(loc).Format("15:04") {
+		t.Fatalf("not a repeated wall time: %v %v", first.In(loc), second.In(loc))
 	}
-	if db.SameMtime("2025-10-30 22:34:21.081077", ts) || db.SameMtime("2025-10-30 22:34:21", ts) {
-		t.Error("SameMtime too lenient")
+	if _, err := d.CommitDiscovered([]db.DiscoveredFile{
+		{Dir: "/m", Name: "first", Size: 1, Mtime: first},
+		{Dir: "/m", Name: "second", Size: 1, Mtime: second},
+	}, nil); err != nil {
+		t.Fatal(err)
 	}
+	rec, err := d.DirFiles("/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec["first"].Same(1, first) || !rec["second"].Same(1, second) {
+		t.Errorf("recorded mtimes read as changed: %+v", rec)
+	}
+	if rec["first"].Same(1, second) || rec["first"].Same(1, first.Add(time.Nanosecond)) || rec["first"].Same(2, first) {
+		t.Error("Same is too lenient")
+	}
+	dir, _, _ := db.DirByPath(d, "/m")
+	files, _, err := d.ListDir(*dir)
+	if err != nil || len(files) != 2 || !files[0].Mtime.Equal(first) || !files[1].Mtime.Equal(second) {
+		t.Errorf("ListDir = %+v, %v", files, err)
+	}
+}
+
+// Migration to v15 converts the text mtimes, read as local time, to Unix
+// nanoseconds, and leaves NULL and unparseable ones NULL.
+func TestMigrateV14(t *testing.T) {
+	loc := localZone(t, "Europe/Helsinki")
+	d := dbtest.New(t)
+	for _, n := range []string{"whole", "micro", "null", "junk"} {
+		dbtest.AddFile(t, d, "/m/"+n, n)
+	}
+	dbtest.Exec(t, d, dbtest.MtimeV14,
+		"UPDATE instance SET mtime = '2024-01-02 03:04:05' WHERE filename = 'whole'",
+		"UPDATE instance SET mtime = '2025-10-30 22:34:21.081075' WHERE filename = 'micro'",
+		"UPDATE instance SET mtime = 'not a time' WHERE filename = 'junk'")
+	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
+		t.Fatalf("RequireSchema = %v", err)
+	}
+	var out strings.Builder
+	if err := d.Upgrade(&out); err != nil || !strings.Contains(out.String(), "schema v15") {
+		t.Fatalf("Upgrade: %v, %q", err, out.String())
+	}
+	if err := d.RequireSchema(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"whole": time.Date(2024, 1, 2, 3, 4, 5, 0, loc).UnixNano(),
+		"micro": time.Date(2025, 10, 30, 22, 34, 21, 81075000, loc).UnixNano(),
+		"null":  nil, "junk": nil,
+	}
+	rows, err := d.Query("SELECT filename, mtime, typeof(mtime) FROM instance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var name, typ string
+		var m sql.NullInt64
+		if err := rows.Scan(&name, &m, &typ); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if w := want[name]; w == nil && (m.Valid || typ != "null") || w != nil && (!m.Valid || m.Int64 != w.(int64) || typ != "integer") {
+			t.Errorf("%s: mtime %v (%s), want %v", name, m, typ, w)
+		}
+	}
+	if n != 4 {
+		t.Errorf("%d instances", n)
+	}
+	var decl string
+	if err := d.QueryRow("SELECT type FROM pragma_table_info('instance') WHERE name = 'mtime'").Scan(&decl); err != nil || decl != "INTEGER" {
+		t.Errorf("mtime column type %q, %v", decl, err)
+	}
+	ftsIntegrity(t, d, "migration")
 }
 
 // Prune commits every PruneBatch deletions; with a batch of 1 every commit
@@ -494,7 +604,7 @@ func TestFileInfoMtime(t *testing.T) {
 	d := dbtest.New(t)
 	dbtest.AddFile(t, d, "/m/garden/lantern.jpg", "lantern")
 	r, found, err := d.FileInfo("/m/garden/lantern.jpg")
-	if err != nil || !found || r.Mtime != dbtest.Mtime || r.Size != 7 {
+	if err != nil || !found || !r.Mtime.Equal(dbtest.Mtime) || r.Size != 7 {
 		t.Errorf("FileInfo = %+v, %v, %v", r, found, err)
 	}
 }
@@ -583,7 +693,7 @@ func TestFilesUnderMtime(t *testing.T) {
 	dbtest.AddFile(t, d, "/m/lantern/wick.jpg", "w")
 	id, _, _ := db.DirByPath(d, "/m/lantern")
 	got, err := d.FilesUnder(*id, true)
-	if err != nil || len(got) != 1 || got[0].Mtime != dbtest.Mtime {
+	if err != nil || len(got) != 1 || !got[0].Mtime.Equal(dbtest.Mtime) {
 		t.Fatalf("FilesUnder = %+v, %v", got, err)
 	}
 }
@@ -663,6 +773,10 @@ func TestMigrateV7(t *testing.T) {
 	var sizes string
 	if err := d.QueryRow("SELECT group_concat(id || ':' || size || ':' || file_id, ' ') FROM (SELECT * FROM instance ORDER BY id)").Scan(&sizes); err != nil || sizes != "5:111:1 9:222:2" {
 		t.Errorf("instances = %q, %v", sizes, err)
+	}
+	var mtime sql.NullInt64
+	if err := d.QueryRow("SELECT mtime FROM instance WHERE id = 5").Scan(&mtime); err != nil || mtime.Int64 != time.Date(2024, 1, 2, 3, 4, 5, 0, time.Local).UnixNano() {
+		t.Errorf("v7 mtime = %v, %v", mtime, err)
 	}
 	var tagged int
 	if err := d.QueryRow("SELECT COUNT(*) FROM content_tag WHERE sha256 = 's2'").Scan(&tagged); err != nil || tagged != 1 {

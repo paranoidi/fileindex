@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/paranoidi/fileindex/db"
 )
@@ -52,6 +53,15 @@ func Exec(t testing.TB, d *db.DB, qs ...string) {
 	}
 }
 
+// MtimeV14 turns a current schema back into v14: instance.mtime is a TIMESTAMP
+// column again, empty (a fixture sets text values). Start of a v14 migration fixture.
+const MtimeV14 = `ALTER TABLE instance ADD COLUMN mtime_text TIMESTAMP;
+ALTER TABLE instance DROP COLUMN mtime;
+ALTER TABLE instance RENAME COLUMN mtime_text TO mtime;
+DELETE FROM schema_version;
+INSERT INTO schema_version (version) VALUES (14);
+`
+
 // UnhashedV13 turns a current schema back into v13: no unhashed counts on dirs.
 // Start of a v13 migration fixture.
 const UnhashedV13 = `ALTER TABLE dir DROP COLUMN unhashed_below;
@@ -94,8 +104,11 @@ CREATE TABLE file_tag (
 );
 CREATE INDEX idx_file_tag_instance_id ON file_tag(instance_id);`
 
-// Mtime is the mtime AddFile stores.
-const Mtime = "2024-01-02 03:04:05"
+// Mtime is the mtime AddFile stores; MtimeText is how the CLI shows it in the
+// local zone.
+var Mtime = time.Date(2024, 1, 2, 3, 4, 5, 0, time.Local)
+
+const MtimeText = "2024-01-02 03:04:05"
 
 // AddFile records content as an instance at the absolute path p, creating the dirs
 // and the file row (md5, sha256, sha256_sample of content; no noexif hash) as needed.
@@ -123,7 +136,7 @@ func AddFile(t testing.TB, d *db.DB, p, content string) int64 {
 	}
 	name := path.Base(p)
 	res, err := d.Exec("INSERT INTO instance (file_id, dir_id, filename, filename_lower, size, mtime) VALUES (?, ?, ?, ?, ?, ?)",
-		fileID, dirID, name, db.Lower(name), len(content), Mtime)
+		fileID, dirID, name, db.Lower(name), len(content), db.MtimeNanos(Mtime))
 	if err != nil {
 		t.Fatal(err)
 	}

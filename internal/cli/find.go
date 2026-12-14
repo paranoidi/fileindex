@@ -93,8 +93,8 @@ func findCmd(a *app) *cobra.Command {
 				} else {
 					fmt.Fprintln(a.stdout, "  Type: file")
 					fmt.Fprintf(a.stdout, "  Size: %s\n", db.FormatSize(r.Size))
-					if r.Mtime != "" {
-						fmt.Fprintf(a.stdout, "  Modified: %s\n", r.Mtime)
+					if !r.Mtime.IsZero() {
+						fmt.Fprintf(a.stdout, "  Modified: %s\n", displayMtime(r.Mtime))
 					}
 				}
 				fmt.Fprintln(a.stdout)

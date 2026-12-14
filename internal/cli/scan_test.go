@@ -70,14 +70,14 @@ func TestScanStoresAbsolutePaths(t *testing.T) {
 	}
 	var md5 string
 	var size int64
-	var mtime string
-	err := d.QueryRow("SELECT f.md5, f.filesize, CAST(i.mtime AS TEXT) FROM instance i JOIN file f ON f.id = i.file_id WHERE i.dir_id = ? AND i.filename = 'a.jpg'", *id).Scan(&md5, &size, &mtime)
+	var mtime int64
+	err := d.QueryRow("SELECT f.md5, f.filesize, i.mtime FROM instance i JOIN file f ON f.id = i.file_id WHERE i.dir_id = ? AND i.filename = 'a.jpg'", *id).Scan(&md5, &size, &mtime)
 	if err != nil || len(md5) != 32 || size != 3 {
 		t.Fatalf("row: %q %d %v", md5, size, err)
 	}
 	fi, _ := os.Stat(filepath.Join(tree, "sub", "a.jpg"))
-	if mtime != db.FormatMtime(fi.ModTime()) {
-		t.Errorf("mtime %q, want %q", mtime, db.FormatMtime(fi.ModTime()))
+	if mtime != db.MtimeNanos(fi.ModTime()) {
+		t.Errorf("mtime %d, want %d", mtime, db.MtimeNanos(fi.ModTime()))
 	}
 }
 

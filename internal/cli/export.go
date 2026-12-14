@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"database/sql"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -119,13 +120,21 @@ func readImportCSV(path string) (rows []db.ImportRow, errs []string, err error) 
 		row := db.ImportRow{
 			MD5: get("md5"), SHA256: get("sha256"), NoExifJPEG: get("sha256_noexif_jpeg"), Sample: get("sha256_sample"),
 			FileCreated: get("file_created_at"), FileLastSeen: get("file_last_seen"),
-			Path: get("path"), Filename: get("filename"), Mtime: get("mtime"),
+			Path: get("path"), Filename: get("filename"),
 			InstCreated: get("instance_created_at"), InstLastSeen: get("instance_last_seen"),
 		}
 		size, perr := config.ParseInt(get("filesize"))
 		row.Size = int64(size)
 		var e string
+		if m := get("mtime"); m != "" {
+			if t, merr := time.Parse(time.RFC3339Nano, m); merr == nil {
+				row.Mtime = sql.NullInt64{Int64: db.MtimeNanos(t), Valid: true}
+			} else {
+				e = "Invalid mtime format: " + m
+			}
+		}
 		switch {
+		case e != "":
 		case row.MD5 == "":
 			e = "Missing required md5 hash"
 		case row.Filename == "":

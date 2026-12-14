@@ -63,9 +63,9 @@ func lsCmd(a *app) *cobra.Command {
 				fmt.Fprintln(w, "Files:")
 				var total int64
 				for _, f := range files {
-					mtime := f.Mtime
-					if mtime == "" {
-						mtime = "N/A"
+					mtime := "N/A"
+					if !f.Mtime.IsZero() {
+						mtime = displayMtime(f.Mtime)
 					}
 					fmt.Fprintf(w, "  %-40s %10s  %s%s\n", f.Name, db.FormatSize(f.Size), mtime, tagSuffix(f.Tags))
 					total += f.Size

@@ -1,7 +1,8 @@
-// Package db holds the schema v14 SQLite index and every query on it.
+// Package db holds the schema v15 SQLite index and every query on it.
 //
-// Read TIMESTAMP columns (mtime, created_at, last_seen) as CAST(col AS TEXT):
-// the driver otherwise parses them into time.Time and reformats them.
+// Read TIMESTAMP columns (created_at, last_seen) as CAST(col AS TEXT): the driver
+// otherwise parses them into time.Time and reformats them. instance.mtime is not
+// one: it is an INTEGER of Unix nanoseconds (see MtimeNanos), scanned as such.
 package db
 
 import (
@@ -12,11 +13,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 14
+const SchemaVersion = 15
 
 // Querier is satisfied by *sql.DB and *sql.Tx, so helpers can run inside a caller's transaction.
 type Querier interface {
@@ -126,7 +128,7 @@ CREATE INDEX idx_file_sha256_noexif_jpeg ON file(sha256_noexif_jpeg);
 CREATE INDEX idx_file_sha256_sample ON file(sha256_sample);
 CREATE INDEX idx_file_size ON file(filesize);
 CREATE INDEX idx_dir_tag_dir_id ON dir_tag(dir_id);
-` + instanceIndexes + sampleTagSchema + dirPrintSchema + ftsSchema + `INSERT INTO schema_version (version) VALUES (14);
+` + instanceIndexes + sampleTagSchema + dirPrintSchema + ftsSchema + `INSERT INTO schema_version (version) VALUES (15);
 `
 
 // contentTagSchema holds file tags. A content tag is keyed by sha256, not file.id:
@@ -203,7 +205,7 @@ func instanceDDL(name string) string {
     filename TEXT NOT NULL,
     filename_lower TEXT NOT NULL,
     size INTEGER NOT NULL,
-    mtime TIMESTAMP,
+    mtime INTEGER, -- Unix nanoseconds, NULL when unknown
     sha256_sample TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -434,7 +436,7 @@ func (d *DB) Init() error {
 	return d.RequireSchema()
 }
 
-// Upgrade migrates a v6 to v13 DB to the current schema, announced on w
+// Upgrade migrates a v6 to v14 DB to the current schema, announced on w
 // since rebuilding the FTS indexes takes minutes on millions of instances. A DB
 // already current is left alone.
 func (d *DB) Upgrade(w io.Writer) error {
@@ -472,8 +474,110 @@ func (d *DB) Upgrade(w io.Writer) error {
 			return err
 		}
 	}
-	fmt.Fprintln(w, "Migrating database to schema v14 (unhashed files counted per directory)...")
-	return d.migrateV13()
+	if v.Int64 < 14 {
+		fmt.Fprintln(w, "Migrating database to schema v14 (unhashed files counted per directory)...")
+		if err := d.migrateV13(); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintln(w, "Migrating database to schema v15 (mtimes stored as Unix nanoseconds)...")
+	return d.migrateV14()
+}
+
+// mtimeBatch is how many instance rows migrateV14 converts per query.
+const mtimeBatch = 10000
+
+// migrateV14 rebuilds instance with mtime as INTEGER (SQLite cannot change a
+// declared column type in place, and the driver reads TIMESTAMP columns as
+// time.Time), then converts the copied text mtimes to Unix nanoseconds in
+// batches. Text was written as naive local time, parsed back in time.Local; a
+// wall time the clock repeated (DST fall-back) gets one of its instants, and
+// the next rescan repairs it. Unparseable text becomes NULL. Like migrateV7 it
+// keeps ids and runs on one connection with foreign keys off.
+func (d *DB) migrateV14() error {
+	ctx := context.Background()
+	conn, err := d.w.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON") }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(instanceDDL("instance_new") + `
+INSERT INTO instance_new (id, file_id, dir_id, filename, filename_lower, size, mtime, sha256_sample, created_at, last_seen)
+SELECT id, file_id, dir_id, filename, filename_lower, size, mtime, sha256_sample, created_at, last_seen FROM instance;
+DROP TABLE instance;
+ALTER TABLE instance_new RENAME TO instance;
+` + instanceIndexes + ftsTriggers); err != nil {
+		return err
+	}
+	update, err := tx.Prepare("UPDATE instance SET mtime = ? WHERE id = ?")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = update.Close() }()
+	type conv struct {
+		id int64
+		ns any
+	}
+	for last := int64(0); ; { // keyset on id: each batch reads only rows past the last one
+		rows, err := tx.Query("SELECT id, mtime FROM instance WHERE id > ? AND typeof(mtime) = 'text' ORDER BY id LIMIT ?", last, mtimeBatch)
+		if err != nil {
+			return err
+		}
+		var batch []conv
+		for rows.Next() {
+			var c conv
+			var text string
+			if err := rows.Scan(&c.id, &text); err != nil {
+				rows.Close()
+				return err
+			}
+			c.ns = parseOldMtime(text)
+			batch = append(batch, c)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, c := range batch {
+			if _, err := update.Exec(c.ns, c.id); err != nil {
+				return err
+			}
+		}
+		last = batch[len(batch)-1].id
+	}
+	if _, err := tx.Exec("INSERT INTO schema_version (version) VALUES (15)"); err != nil {
+		return err
+	}
+	var bad int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM pragma_foreign_key_check").Scan(&bad); err != nil {
+		return err
+	}
+	if bad > 0 {
+		return fmt.Errorf("Migration to schema v15 left %d foreign key violations", bad)
+	}
+	return tx.Commit()
+}
+
+// parseOldMtime reads a v14 mtime text as local time; nil when it is not one.
+func parseOldMtime(s string) any {
+	for _, layout := range []string{"2006-01-02 15:04:05.000000", "2006-01-02 15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return MtimeNanos(t)
+		}
+	}
+	return nil
 }
 
 // migrateV13 adds dir.unhashed_below and counts it.

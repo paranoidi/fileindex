@@ -1,8 +1,10 @@
 package db
 
 import (
+	"database/sql"
 	"slices"
 	"strings"
+	"time"
 )
 
 // treeCTE selects a dir and all its descendants as dir_tree(id); bind the root id.
@@ -17,8 +19,8 @@ type Match struct {
 	Path                string
 	Size                int64
 	MD5, SHA256, Sample string
-	NoExifJPEG          string // "" when NULL
-	Mtime               string // raw stored text, "" when NULL
+	NoExifJPEG          string    // "" when NULL
+	Mtime               time.Time // zero when NULL
 }
 
 // FindByHash returns every instance whose file has h as any of its four hashes,
@@ -31,24 +33,26 @@ func (d *DB) FindByHash(h string) ([]Match, error) {
 	}
 	defer tx.Rollback()
 	rows, err := tx.Query(`SELECT i.dir_id, i.filename, i.size, f.md5, f.sha256,
-COALESCE(f.sha256_sample, ''), COALESCE(f.sha256_noexif_jpeg, ''), COALESCE(CAST(i.mtime AS TEXT), '')
+COALESCE(f.sha256_sample, ''), COALESCE(f.sha256_noexif_jpeg, ''), i.mtime
 FROM file f JOIN instance i ON f.id = i.file_id
 WHERE f.md5 = ?1 OR f.sha256 = ?1 OR f.sha256_noexif_jpeg = ?1 OR f.sha256_sample = ?1`, h)
 	if err != nil {
 		return nil, err
 	}
 	type raw struct {
-		dir  int64
-		name string
-		m    Match
+		dir   int64
+		name  string
+		m     Match
+		mtime sql.NullInt64
 	}
 	var found []raw
 	for rows.Next() {
 		var r raw
-		if err := rows.Scan(&r.dir, &r.name, &r.m.Size, &r.m.MD5, &r.m.SHA256, &r.m.Sample, &r.m.NoExifJPEG, &r.m.Mtime); err != nil {
+		if err := rows.Scan(&r.dir, &r.name, &r.m.Size, &r.m.MD5, &r.m.SHA256, &r.m.Sample, &r.m.NoExifJPEG, &r.mtime); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.m.Mtime = MtimeTime(r.mtime)
 		found = append(found, r)
 	}
 	rows.Close()
@@ -97,7 +101,7 @@ type Found struct {
 	Name  string
 	Path  string
 	Size  int64
-	Mtime string
+	Mtime time.Time // zero when NULL
 	// Hashed is false while the instance waits to be hashed (dirs: always true).
 	Hashed bool
 }
@@ -163,7 +167,7 @@ func (d *DB) FindByWords(query string, root int64) ([]Found, error) {
 
 // findFiles returns the instances under root matching cond, sorted by name.
 func (d *DB) findFiles(cond string, root int64, args ...any) ([]Found, error) {
-	rows, err := d.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, COALESCE(CAST(i.mtime AS TEXT), ''), i.file_id IS NOT NULL
+	rows, err := d.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i
 WHERE i.dir_id IN (SELECT id FROM dir_tree) AND `+cond+`
 ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
@@ -175,10 +179,12 @@ ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
 	for rows.Next() {
 		var f Found
 		var dir int64
-		if err := rows.Scan(&dir, &f.Name, &f.Size, &f.Mtime, &f.Hashed); err != nil {
+		var mtime sql.NullInt64
+		if err := rows.Scan(&dir, &f.Name, &f.Size, &mtime, &f.Hashed); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		f.Mtime = MtimeTime(mtime)
 		out = append(out, f)
 		dirIDs = append(dirIDs, dir)
 	}
@@ -202,7 +208,7 @@ ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
 type ListedFile struct {
 	Name  string
 	Size  int64
-	Mtime string // "" when NULL
+	Mtime time.Time // zero when NULL
 	// Hashed is false while the file waits to be hashed.
 	Hashed bool
 	Tags   []string
@@ -224,17 +230,19 @@ func (d *DB) ListDir(id int64) (files []ListedFile, subdirs []ListedDir, err err
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := d.Query(`SELECT i.filename, i.size, COALESCE(CAST(i.mtime AS TEXT), ''), i.file_id IS NOT NULL
+	rows, err := d.Query(`SELECT i.filename, i.size, i.mtime, i.file_id IS NOT NULL
 FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	if err != nil {
 		return nil, nil, err
 	}
 	for rows.Next() {
 		var f ListedFile
-		if err := rows.Scan(&f.Name, &f.Size, &f.Mtime, &f.Hashed); err != nil {
+		var mtime sql.NullInt64
+		if err := rows.Scan(&f.Name, &f.Size, &mtime, &f.Hashed); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
+		f.Mtime = MtimeTime(mtime)
 		f.Tags = tags[f.Name]
 		files = append(files, f)
 	}

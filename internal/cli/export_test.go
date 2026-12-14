@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/paranoidi/fileindex/db"
 )
@@ -159,5 +160,25 @@ func TestImportValidation(t *testing.T) {
 
 	if code, _, errOut := h.run("import", "/no/such.csv"); code != 1 || errOut != "Error: CSV file not found: /no/such.csv\n" {
 		t.Errorf("missing file: exit %d %q", code, errOut)
+	}
+}
+
+// Mtimes are RFC 3339 in the CSV: any offset is read, export writes UTC.
+func TestImportExportMtime(t *testing.T) {
+	h, d := findHarness(t)
+	head := strings.TrimSuffix(csvHeader, "\r\n")
+	h.mustRun("import", writeCSV(t, head, md5A+","+shaA+",,,5,,,/m,a.jpg,2024-01-02T05:04:05.5+02:00,,"))
+	var got int64
+	d.QueryRow("SELECT mtime FROM instance").Scan(&got)
+	if want := time.Date(2024, 1, 2, 3, 4, 5, 500000000, time.UTC).UnixNano(); got != want {
+		t.Errorf("mtime %d, want %d", got, want)
+	}
+	var rows [][]string
+	if err := d.ExportRows(func(r []string) error { rows = append(rows, r); return nil }); err != nil || len(rows) != 1 || rows[0][9] != "2024-01-02T03:04:05.5Z" {
+		t.Errorf("export = %v, %v", rows, err)
+	}
+	code, out, _ := h.run("import", "--validate-only", writeCSV(t, head, md5B+","+shaB+",,,5,,,/m,b.jpg,2024-01-02 03:04:05,,"))
+	if code != 1 || !strings.Contains(out, "Row 2: Invalid mtime format: 2024-01-02 03:04:05") {
+		t.Errorf("bad mtime: exit %d, %q", code, out)
 	}
 }
