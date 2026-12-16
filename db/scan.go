@@ -76,9 +76,20 @@ func recordedAt(size int64, t time.Time) Recorded {
 }
 
 // Same reports whether the file still has the recorded size and mtime,
-// whether or not it is hashed.
+// whether or not it is hashed. A recorded mtime that is a whole microsecond may
+// come from a pre-v15 index, whose text mtimes were built through float seconds
+// (truncated, rounded or a microsecond off); it matches within 1us, the old
+// tolerance, so the upgrade does not make every file read as changed and get
+// rewritten and re-hashed. Any other recorded mtime must match exactly.
 func (r Recorded) Same(size int64, mtime time.Time) bool {
-	return r.Size == size && r.mtime.Valid && r.mtime.Int64 == MtimeNanos(mtime)
+	if r.Size != size || !r.mtime.Valid {
+		return false
+	}
+	rec, n := r.mtime.Int64, MtimeNanos(mtime)
+	if rec%1000 != 0 {
+		return rec == n
+	}
+	return n > rec-1000 && n < rec+1000
 }
 
 // Unchanged reports whether the instance is hashed and the file still has the

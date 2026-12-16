@@ -341,6 +341,38 @@ func TestSameMtimeAcrossDSTFallBack(t *testing.T) {
 	}
 }
 
+// A whole-microsecond mtime, the precision of a pre-v15 record, matches a file
+// whose mtime is within 1us of it, as the old text comparison did; a full
+// nanosecond record matches only exactly.
+func TestSameMicrosecondRecord(t *testing.T) {
+	d := indextest.New(t)
+	rec := time.Date(2025, 10, 30, 22, 34, 21, 81075000, time.UTC)
+	exact := time.Date(2025, 10, 30, 22, 34, 21, 81075321, time.UTC)
+	if _, err := d.CommitDiscovered([]db.DiscoveredFile{
+		{Dir: "/m", Name: "old", Size: 1, Mtime: rec},
+		{Dir: "/m", Name: "new", Size: 1, Mtime: exact},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	files, err := d.DirFiles("/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []time.Duration{0, 321, 999, -999} {
+		if !files["old"].Same(1, rec.Add(off)) {
+			t.Errorf("microsecond record read as changed %v off", off)
+		}
+	}
+	for _, off := range []time.Duration{1000, -1000, time.Second} {
+		if files["old"].Same(1, rec.Add(off)) {
+			t.Errorf("microsecond record matched %v off", off)
+		}
+	}
+	if !files["new"].Same(1, exact) || files["new"].Same(1, exact.Add(1)) {
+		t.Error("nanosecond record must match exactly")
+	}
+}
+
 // Migration to v15 converts the text mtimes, read as local time, to Unix
 // nanoseconds, and leaves NULL and unparseable ones NULL.
 func TestMigrateV14(t *testing.T) {
