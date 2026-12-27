@@ -134,8 +134,9 @@ func (d *DB) ImportBatch(rows []ImportRow) (files, instances int, err error) {
 			return 0, 0, err
 		}
 		var instID int64
-		var unhashed bool
-		err = tx.QueryRow("SELECT id, file_id IS NULL FROM instance WHERE dir_id = ? AND filename = ?", dirID, r.Filename).Scan(&instID, &unhashed)
+		var unhashed, sampled int64
+		err = tx.QueryRow("SELECT id, file_id IS NULL, file_id IS NULL AND sha256_sample IS NOT NULL FROM instance WHERE dir_id = ? AND filename = ?",
+			dirID, r.Filename).Scan(&instID, &unhashed, &sampled)
 		switch err {
 		case sql.ErrNoRows:
 			_, err = insertOmittingEmpty(tx, "instance",
@@ -144,9 +145,7 @@ func (d *DB) ImportBatch(rows []ImportRow) (files, instances int, err error) {
 				map[string]string{"created_at": r.InstCreated, "last_seen": r.InstLastSeen})
 			instances++
 		case nil:
-			if unhashed {
-				deltas.add(dirID, -1)
-			}
+			deltas.add(dirID, -unhashed, -sampled)
 			_, err = tx.Exec("UPDATE instance SET file_id = ?, size = ?, mtime = ?, last_seen = COALESCE(?, last_seen) WHERE id = ?",
 				fileID, r.Size, mtimeArg(r.Mtime), nullIfEmpty(r.InstLastSeen), instID)
 		}

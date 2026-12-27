@@ -24,7 +24,7 @@ type DirNode struct {
 // the dirs above them, which is all a tree view of the matches needs.
 type TagMatches struct {
 	// Files are the matching files by dir, each list sorted by name. Name, Size, Mtime and
-	// Hashed are set.
+	// Hashed and Sampled are set.
 	Files map[DirID][]ListedFile
 	// Matched are the dirs that carry the tags themselves.
 	Matched map[DirID]bool
@@ -41,7 +41,8 @@ const (
   SELECT i.id, ct.tag_id FROM content_tag ct CROSS JOIN file f ON f.sha256 = ct.sha256 CROSS JOIN instance i ON i.file_id = f.id
   WHERE ct.tag_id IN (` + tagNames + `)
   UNION SELECT instance_id, tag_id FROM pending_tag WHERE tag_id IN (` + tagNames + `))
-SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL
+SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL,
+i.file_id IS NULL AND i.sha256_sample IS NOT NULL
 FROM (SELECT inst FROM hit GROUP BY inst HAVING COUNT(DISTINCT tag) >= ?2) m CROSS JOIN instance i ON i.id = m.inst`
 
 	matchedDirs = `SELECT dir_id FROM dir_tag WHERE tag_id IN (` + tagNames + `) AND dir_id IS NOT NULL
@@ -90,7 +91,7 @@ func (d *DB) TagMatches(ctx context.Context, tags []string, all bool) (TagMatche
 		var dir int64
 		var f ListedFile
 		var mtime sql.NullInt64
-		if err := rows.Scan(&dir, &f.Name, &f.Size, &mtime, &f.Hashed); err != nil {
+		if err := rows.Scan(&dir, &f.Name, &f.Size, &mtime, &f.Hashed, &f.Sampled); err != nil {
 			_ = rows.Close()
 			return ms, err
 		}

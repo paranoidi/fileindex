@@ -121,14 +121,15 @@ func (d *DB) SubdirFileCounts(path string) (map[string]int64, error) {
 	return byName[int64](d, path, treeFilesQuery)
 }
 
-// Subdirs lists the subdirectories directly in the dir at path by name: Name and Unhashed (a
-// file below waits to be hashed, from dir.unhashed_below), without tags.
+// Subdirs lists the subdirectories directly in the dir at path by name: Name, Unhashed (a
+// file below waits to be hashed) and NoHash (one of those has no sample either), from the
+// dir's counts, without tags.
 func (d *DB) Subdirs(path string) (map[string]ListedDir, error) {
 	id, found, err := d.dirID(path)
 	if err != nil || !found {
 		return nil, err
 	}
-	rows, err := d.sql.Query("SELECT name, unhashed_below > 0 FROM dir WHERE parent_id IS ?", id)
+	rows, err := d.sql.Query("SELECT name, unhashed_below > 0, unhashed_below > sampled_below FROM dir WHERE parent_id IS ?", id)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +137,7 @@ func (d *DB) Subdirs(path string) (map[string]ListedDir, error) {
 	out := map[string]ListedDir{}
 	for rows.Next() {
 		var s ListedDir
-		if err := rows.Scan(&s.Name, &s.Unhashed); err != nil {
+		if err := rows.Scan(&s.Name, &s.Unhashed, &s.NoHash); err != nil {
 			return nil, err
 		}
 		out[s.Name] = s

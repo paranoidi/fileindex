@@ -1,4 +1,4 @@
-// Package db holds the schema v15 SQLite index and every query on it. The connection pool is
+// Package db holds the schema v16 SQLite index and every query on it. The connection pool is
 // private: callers use the methods, and no database/sql type is exported (ADR 0005).
 //
 // Read TIMESTAMP columns (created_at, last_seen) as CAST(col AS TEXT): the driver
@@ -20,7 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 15
+const SchemaVersion = 16
 
 // querier is satisfied by *sql.DB and *sql.Tx, so helpers can run inside a caller's transaction.
 type querier interface {
@@ -95,6 +95,7 @@ CREATE TABLE dir (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     unhashed_below INTEGER NOT NULL DEFAULT 0,
+    sampled_below INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (parent_id) REFERENCES dir(id) ON DELETE CASCADE,
     UNIQUE(parent_id, name)
 );
@@ -130,7 +131,7 @@ CREATE INDEX idx_file_sha256_noexif_jpeg ON file(sha256_noexif_jpeg);
 CREATE INDEX idx_file_sha256_sample ON file(sha256_sample);
 CREATE INDEX idx_file_size ON file(filesize);
 CREATE INDEX idx_dir_tag_dir_id ON dir_tag(dir_id);
-` + instanceIndexes + sampleTagSchema + dirPrintSchema + ftsSchema + `INSERT INTO schema_version (version) VALUES (15);
+` + instanceIndexes + sampleTagSchema + dirPrintSchema + ftsSchema + `INSERT INTO schema_version (version) VALUES (16);
 `
 
 // contentTagSchema holds file tags. A content tag is keyed by sha256, not file.id:
@@ -438,7 +439,7 @@ func (d *DB) Init() error {
 	return d.RequireSchema()
 }
 
-// Upgrade migrates a v6 to v14 DB to the current schema, announced on w
+// Upgrade migrates a v6 to v15 DB to the current schema, announced on w
 // since rebuilding the FTS indexes takes minutes on millions of instances. A DB
 // already current is left alone.
 func (d *DB) Upgrade(w io.Writer) error {
@@ -482,8 +483,14 @@ func (d *DB) Upgrade(w io.Writer) error {
 			return err
 		}
 	}
-	fmt.Fprintln(w, "Migrating database to schema v15 (mtimes stored as Unix nanoseconds)...")
-	return d.migrateV14()
+	if v.Int64 < 15 {
+		fmt.Fprintln(w, "Migrating database to schema v15 (mtimes stored as Unix nanoseconds)...")
+		if err := d.migrateV14(); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintln(w, "Migrating database to schema v16 (fast-hashed files counted per directory)...")
+	return d.migrateV15()
 }
 
 // mtimeBatch is how many instance rows migrateV14 converts per query.
@@ -582,7 +589,26 @@ func parseOldMtime(s string) any {
 	return nil
 }
 
-// migrateV13 adds dir.unhashed_below and counts it.
+// migrateV15 adds dir.sampled_below and counts both of a dir's counts.
+func (d *DB) migrateV15() error {
+	tx, err := d.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("ALTER TABLE dir ADD COLUMN sampled_below INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := recount(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT INTO schema_version (version) VALUES (16)"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV13 adds dir.unhashed_below. migrateV15 counts it: recount needs both columns.
 func (d *DB) migrateV13() error {
 	tx, err := d.begin()
 	if err != nil {
@@ -590,9 +616,6 @@ func (d *DB) migrateV13() error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec("ALTER TABLE dir ADD COLUMN unhashed_below INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := recount(tx); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("INSERT INTO schema_version (version) VALUES (14)"); err != nil {

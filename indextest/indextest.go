@@ -162,6 +162,28 @@ func MarkUnhashed(t testing.TB, d *db.DB, p string) {
 	}
 }
 
+// MarkSampled turns the file at p, hashed or not, into a fast-hashed one: the instance waits
+// for its hash but has a sample, the one it or its file row had, else a placeholder.
+func MarkSampled(t testing.TB, d *db.DB, p string) {
+	t.Helper()
+	dir, ok, err := lookupDir(dbaccess.SQL(d), path.Dir(p))
+	if err != nil || !ok {
+		t.Fatalf("MarkSampled %s: no such dir (%v)", p, err)
+	}
+	res, err := dbaccess.Write(d).Exec(`UPDATE instance SET file_id = NULL,
+sha256_sample = COALESCE(sha256_sample, (SELECT sha256_sample FROM file WHERE id = instance.file_id), 'sample')
+WHERE dir_id = ? AND filename = ?`, dir, path.Base(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("MarkSampled %s: no such file", p)
+	}
+	if err := d.Recount(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // AddTag puts tag on the file or directory at p (the index's own tagging, so a file's tag
 // goes on its content).
 func AddTag(t testing.TB, d *db.DB, p, tag string) {

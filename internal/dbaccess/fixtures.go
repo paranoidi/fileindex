@@ -22,18 +22,26 @@ func Exec(t testing.TB, d any, qs ...string) {
 	}
 }
 
-// MtimeV14 turns a current schema back into v14: instance.mtime is a TIMESTAMP
-// column again, empty (a fixture sets text values). Start of a v14 migration fixture.
-const MtimeV14 = `ALTER TABLE instance ADD COLUMN mtime_text TIMESTAMP;
+// SampledV15 turns a current schema back into v15: no sampled counts on dirs.
+// Start of a v15 migration fixture.
+const SampledV15 = `ALTER TABLE dir DROP COLUMN sampled_below;
+DELETE FROM schema_version;
+INSERT INTO schema_version (version) VALUES (15);
+`
+
+// MtimeV14 turns a current schema back into v14 (SampledV15, then instance.mtime as a TIMESTAMP
+// column again, empty; a fixture sets text values). Start of a v14 migration fixture.
+const MtimeV14 = SampledV15 + `ALTER TABLE instance ADD COLUMN mtime_text TIMESTAMP;
 ALTER TABLE instance DROP COLUMN mtime;
 ALTER TABLE instance RENAME COLUMN mtime_text TO mtime;
 DELETE FROM schema_version;
 INSERT INTO schema_version (version) VALUES (14);
 `
 
-// UnhashedV13 turns a current schema back into v13: no unhashed counts on dirs.
+// UnhashedV13 turns a current schema back into v13 (SampledV15, then no unhashed
+// counts on dirs).
 // Start of a v13 migration fixture.
-const UnhashedV13 = `ALTER TABLE dir DROP COLUMN unhashed_below;
+const UnhashedV13 = SampledV15 + `ALTER TABLE dir DROP COLUMN unhashed_below;
 DELETE FROM schema_version;
 INSERT INTO schema_version (version) VALUES (13);
 `

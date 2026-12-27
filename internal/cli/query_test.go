@@ -102,7 +102,7 @@ func TestFindOutdatedSchema(t *testing.T) {
 	if _, err := dbaccess.SQL(d).Exec("INSERT INTO schema_version (version) VALUES (6)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbaccess.SQL(d).Exec("DELETE FROM schema_version WHERE version = 15"); err != nil {
+	if _, err := dbaccess.SQL(d).Exec("DELETE FROM schema_version WHERE version > 6"); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, errOut := h.run("find", "*", "/m"); code != 1 || !strings.Contains(errOut, "run `fileindex upgrade-db`") {

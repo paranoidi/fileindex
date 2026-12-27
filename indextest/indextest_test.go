@@ -77,3 +77,19 @@ func TestAddFilesInOneTransaction(t *testing.T) {
 		t.Errorf("tags follow the content: %v, %v", got, err)
 	}
 }
+
+func TestMarkSampled(t *testing.T) {
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/harbor", "harbor")
+	indextest.AddUnhashed(t, d, "/m/meadow", 3)
+	for _, p := range []string{"/m/harbor", "/m/meadow"} {
+		indextest.MarkSampled(t, d, p)
+		if full, sample := indextest.IsHashed(t, d, p); full || !sample {
+			t.Errorf("%s: full %v, sample %v", p, full, sample)
+		}
+	}
+	subs, err := d.Subdirs("/")
+	if err != nil || !subs["m"].Unhashed || subs["m"].NoHash {
+		t.Errorf("Subdirs = %+v, %v", subs, err)
+	}
+}

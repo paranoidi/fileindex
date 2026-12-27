@@ -52,12 +52,12 @@ func (f ScannedFile) Path() string { return filepath.Join(f.Dir, f.Name) }
 
 // Recorded is the size and stored mtime (Unix nanoseconds, NULL when unknown) of
 // an indexed instance; Hashed is false while the instance waits to be hashed, and
-// Fast is true once its sample is hashed.
+// Sampled is true while it waits with its sample hashed (fast-hashed).
 type Recorded struct {
-	Size   int64
-	mtime  sql.NullInt64
-	Hashed bool
-	Fast   bool
+	Size    int64
+	mtime   sql.NullInt64
+	Hashed  bool
+	Sampled bool
 }
 
 // ModTime is the recorded mtime, the zero time when unknown (HasMtime false).
@@ -125,7 +125,7 @@ func (d *DB) NewDirLister() (*DirLister, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, err := d.sql.Prepare(`SELECT filename, size, mtime, file_id IS NOT NULL, sha256_sample IS NOT NULL
+	files, err := d.sql.Prepare(`SELECT filename, size, mtime, file_id IS NOT NULL, file_id IS NULL AND sha256_sample IS NOT NULL
 FROM instance WHERE dir_id = ?`)
 	if err != nil {
 		_ = child.Close()
@@ -185,7 +185,7 @@ func (l *DirLister) Files(dir string) (map[string]Recorded, error) {
 	for rows.Next() {
 		var name string
 		var r Recorded
-		if err := rows.Scan(&name, &r.Size, &r.mtime, &r.Hashed, &r.Fast); err != nil {
+		if err := rows.Scan(&name, &r.Size, &r.mtime, &r.Hashed, &r.Sampled); err != nil {
 			return nil, err
 		}
 		out[name] = r
@@ -236,14 +236,14 @@ func (d *DB) CommitDiscovered(files []DiscoveredFile, dirs []string) (BatchResul
 		}
 		mtime := MtimeNanos(f.Mtime)
 		var instID int64
-		var hashed bool
-		err := q.QueryRow("SELECT id, file_id IS NOT NULL FROM instance WHERE dir_id IS ? AND filename = ?", dirID, f.Name).Scan(&instID, &hashed)
+		var hashed, sampled int64
+		err := q.QueryRow("SELECT id, file_id IS NOT NULL, file_id IS NULL AND sha256_sample IS NOT NULL FROM instance WHERE dir_id IS ? AND filename = ?",
+			dirID, f.Name).Scan(&instID, &hashed, &sampled)
 		switch err {
 		case nil:
 			res.Updated++
-			if hashed {
-				deltas.add(dirID, 1)
-			}
+			deltas.add(dirID, hashed, -sampled) // a hashed one waits again, a sample goes
+
 			if tagged { // before file_id goes: the new content inherits the old one's tags
 				if _, err := q.Exec(`INSERT OR IGNORE INTO pending_tag (tag_id, instance_id) SELECT ct.tag_id, i.id FROM instance i
 CROSS JOIN file f ON f.id = i.file_id CROSS JOIN content_tag ct ON ct.sha256 = f.sha256 WHERE i.id = ?`, instID); err != nil {
@@ -259,7 +259,7 @@ CROSS JOIN file f ON f.id = i.file_id CROSS JOIN content_tag ct ON ct.sha256 = f
 				continue
 			}
 			res.Added++
-			deltas.add(dirID, 1)
+			deltas.add(dirID, 1, 0)
 			err = nil
 			added[k] = len(newRows)
 			newRows = append(newRows, []any{nil, dirID, f.Name, Lower(f.Name), f.Size, mtime})
@@ -461,7 +461,7 @@ func (d *DB) CommitScanBatch(files []ScannedFile) (BatchResult, error) {
 	var newRows [][]any         // instances to insert, in one statement at the end
 	added := map[newKey]int{}   // index into newRows
 	var newContent []string     // sha256 of each new file row
-	deltas := unhashedDeltas{}  // instances that gained a file
+	deltas := unhashedDeltas{}  // instances that gained a sample or a file
 	dirOf := func(dir string) (*int64, error) {
 		id, ok := dirs[dir]
 		if !ok {
@@ -480,8 +480,21 @@ func (d *DB) CommitScanBatch(files []ScannedFile) (BatchResult, error) {
 				return res, err
 			}
 			// A file_id means a full hash landed first; a fast hash must not sit beside it.
-			if _, err := q.Exec("UPDATE instance SET sha256_sample = ?, size = ?, mtime = ?, last_seen = CURRENT_TIMESTAMP WHERE dir_id IS ? AND filename = ? AND file_id IS NULL",
-				f.Sample, f.Size, MtimeNanos(f.Mtime), dirID, f.Name); err != nil {
+			var instID int64
+			var sampled bool
+			switch err := q.QueryRow("SELECT id, sha256_sample IS NOT NULL FROM instance WHERE dir_id IS ? AND filename = ? AND file_id IS NULL",
+				dirID, f.Name).Scan(&instID, &sampled); err {
+			case nil:
+				if !sampled {
+					deltas.add(dirID, 0, 1)
+				}
+			case sql.ErrNoRows:
+				continue
+			default:
+				return res, err
+			}
+			if _, err := q.Exec("UPDATE instance SET sha256_sample = ?, size = ?, mtime = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+				f.Sample, f.Size, MtimeNanos(f.Mtime), instID); err != nil {
 				return res, err
 			}
 			continue
@@ -520,14 +533,13 @@ sha256_noexif_jpeg = CASE WHEN ? THEN ? ELSE sha256_noexif_jpeg END WHERE id = ?
 		}
 		mtime := MtimeNanos(f.Mtime)
 		var instID int64
-		var unhashed bool
-		err = q.QueryRow("SELECT id, file_id IS NULL FROM instance WHERE dir_id IS ? AND filename = ?", dirID, f.Name).Scan(&instID, &unhashed)
+		var unhashed, sampled int64
+		err = q.QueryRow("SELECT id, file_id IS NULL, file_id IS NULL AND sha256_sample IS NOT NULL FROM instance WHERE dir_id IS ? AND filename = ?",
+			dirID, f.Name).Scan(&instID, &unhashed, &sampled)
 		switch err {
 		case nil:
 			res.Updated++
-			if unhashed { // a path twice in a batch counts once: the second SELECT sees the first UPDATE
-				deltas.add(dirID, -1)
-			}
+			deltas.add(dirID, -unhashed, -sampled) // a path twice in a batch counts once: the second SELECT sees the first UPDATE
 			_, err = q.Exec("UPDATE instance SET file_id = ?, sha256_sample = NULL, size = ?, mtime = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?", fileID, f.Size, mtime, instID)
 		case sql.ErrNoRows:
 			k := newKey{dirID, f.Name}
@@ -779,17 +791,17 @@ func (d *DB) pruneDir(ctx context.Context, path string, id int64, onDir func(dir
 					return files, dirs, err
 				}
 			}
-			var unhashed int64
-			if err := q.QueryRow("SELECT unhashed_below FROM dir WHERE id = ?", cur.id).Scan(&unhashed); err != nil {
+			var lost hashCounts
+			if err := q.QueryRow("SELECT unhashed_below FROM dir WHERE id = ?", cur.id).Scan(&lost.unhashed); err != nil {
 				return files, dirs, err
 			}
-			if unhashed > 0 { // counting is the dear part, so only where there is something to count
-				if err := q.QueryRow("SELECT COUNT(*) FROM instance WHERE dir_id = ? AND file_id IS NULL AND filename IN (SELECT value FROM json_each(?))",
-					cur.id, string(list)).Scan(&unhashed); err != nil {
+			if lost.unhashed > 0 { // counting is the dear part, so only where there is something to count
+				if err := q.QueryRow("SELECT COUNT(*), COUNT(sha256_sample) FROM instance WHERE dir_id = ? AND file_id IS NULL AND filename IN (SELECT value FROM json_each(?))",
+					cur.id, string(list)).Scan(&lost.unhashed, &lost.sampled); err != nil {
 					return files, dirs, err
 				}
 			}
-			deltas.add(&cur.id, -unhashed)
+			deltas.add(&cur.id, -lost.unhashed, -lost.sampled)
 			r, err := tx.Exec("DELETE FROM instance WHERE dir_id = ? AND filename IN (SELECT value FROM json_each(?))", cur.id, string(list))
 			if err != nil {
 				return files, dirs, err
@@ -837,11 +849,11 @@ func (d *DB) pruneDir(ctx context.Context, path string, id int64, onDir func(dir
 					return files, dirs, err
 				}
 			}
-			f, n, unhashed, err := deleteTree(tx, s.id, s.path, log)
+			f, n, lost, err := deleteTree(tx, s.id, s.path, log)
 			if err != nil {
 				return files, dirs, err
 			}
-			deltas.add(&cur.id, -unhashed)
+			deltas.add(&cur.id, -lost.unhashed, -lost.sampled)
 			files, dirs, pending = files+f, dirs+n, pending+f+n
 			removedDir = true
 			log("Pruning removed directory: " + s.path)
@@ -1030,12 +1042,12 @@ CROSS JOIN instance i ON i.dir_id = t.id WHERE i.file_id IS NOT NULL`, *id)
 	if err != nil {
 		return r, err
 	}
-	var unhashed int64
-	if r.Instances, r.Dirs, unhashed, err = deleteTree(tx, *id, path, nil); err != nil {
+	var lost hashCounts
+	if r.Instances, r.Dirs, lost, err = deleteTree(tx, *id, path, nil); err != nil {
 		return r, err
 	}
 	if parent.Valid { // before the empty ancestors go
-		if err := bumpUnhashed(tx, unhashedDeltas{parent.Int64: -unhashed}); err != nil {
+		if err := bumpUnhashed(tx, unhashedDeltas{parent.Int64: {-lost.unhashed, -lost.sampled}}); err != nil {
 			return r, err
 		}
 	}
@@ -1102,7 +1114,9 @@ func (d *DB) RemoveInstance(path string) (RemovedTree, error) {
 	}
 	var id int64
 	var fileID sql.NullInt64
-	err = tx.QueryRow("SELECT id, file_id FROM instance WHERE dir_id = ? AND filename = ?", *dirID, filepath.Base(path)).Scan(&id, &fileID)
+	var sampled int64
+	err = tx.QueryRow("SELECT id, file_id, file_id IS NULL AND sha256_sample IS NOT NULL FROM instance WHERE dir_id = ? AND filename = ?",
+		*dirID, filepath.Base(path)).Scan(&id, &fileID, &sampled)
 	if err == sql.ErrNoRows {
 		return r, notFound
 	}
@@ -1110,7 +1124,7 @@ func (d *DB) RemoveInstance(path string) (RemovedTree, error) {
 		return r, err
 	}
 	if !fileID.Valid {
-		if err := bumpUnhashed(tx, unhashedDeltas{*dirID: -1}); err != nil {
+		if err := bumpUnhashed(tx, unhashedDeltas{*dirID: {-1, -sampled}}); err != nil {
 			return r, err
 		}
 	}

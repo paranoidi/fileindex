@@ -33,19 +33,18 @@ func (d *DB) MoveInstance(id int64, dstDir, name string) error {
 		return err
 	}
 	var old int64
-	var unhashed bool
-	if err := tx.QueryRow("SELECT dir_id, file_id IS NULL FROM instance WHERE id = ?", id).Scan(&old, &unhashed); err != nil && err != sql.ErrNoRows {
+	var unhashed, sampled int64
+	if err := tx.QueryRow("SELECT dir_id, file_id IS NULL, file_id IS NULL AND sha256_sample IS NOT NULL FROM instance WHERE id = ?", id).Scan(&old, &unhashed, &sampled); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE instance SET dir_id = ?, filename = ?, filename_lower = ? WHERE id = ?", dirID, name, Lower(name), id); err != nil {
 		return err
 	}
-	if unhashed {
-		deltas := unhashedDeltas{old: -1}
-		deltas.add(dirID, 1)
-		if err := bumpUnhashed(tx, deltas); err != nil {
-			return err
-		}
+	deltas := unhashedDeltas{}
+	deltas.add(&old, -unhashed, -sampled)
+	deltas.add(dirID, unhashed, sampled)
+	if err := bumpUnhashed(tx, deltas); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -61,9 +60,9 @@ func (d *DB) MoveDir(id int64, dstParent, name string) error {
 	if err != nil {
 		return err
 	}
-	var n int64
+	var n hashCounts
 	var old sql.NullInt64
-	if err := tx.QueryRow("SELECT unhashed_below, parent_id FROM dir WHERE id = ?", id).Scan(&n, &old); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRow("SELECT unhashed_below, sampled_below, parent_id FROM dir WHERE id = ?", id).Scan(&n.unhashed, &n.sampled, &old); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE dir SET parent_id = ?, name = ?, name_lower = ? WHERE id = ?", parent, name, Lower(name), id); err != nil {
@@ -71,9 +70,9 @@ func (d *DB) MoveDir(id int64, dstParent, name string) error {
 	}
 	// One bump: the old and the new parent chain share ancestors, where the deltas cancel.
 	deltas := unhashedDeltas{}
-	deltas.add(parent, n)
+	deltas.add(parent, n.unhashed, n.sampled)
 	if old.Valid {
-		deltas[old.Int64] -= n
+		deltas.add(&old.Int64, -n.unhashed, -n.sampled)
 	}
 	if err := bumpUnhashed(tx, deltas); err != nil {
 		return err
@@ -92,9 +91,9 @@ func (d *DB) MergeDir(src, dst int64) (dirs, files int64, err error) {
 	}
 	defer tx.Rollback()
 	// src's subtree leaves its parent chain for dst's; mergeDir settles dst itself.
-	var n int64
+	var n hashCounts
 	var srcParent, dstParent sql.NullInt64
-	if err := tx.QueryRow("SELECT unhashed_below, parent_id FROM dir WHERE id = ?", src).Scan(&n, &srcParent); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRow("SELECT unhashed_below, sampled_below, parent_id FROM dir WHERE id = ?", src).Scan(&n.unhashed, &n.sampled, &srcParent); err != nil && err != sql.ErrNoRows {
 		return 0, 0, err
 	}
 	if err := tx.QueryRow("SELECT parent_id FROM dir WHERE id = ?", dst).Scan(&dstParent); err != nil && err != sql.ErrNoRows {
@@ -118,10 +117,10 @@ SELECT EXISTS (SELECT 1 FROM up WHERE id = ?)`, dst, src).Scan(&inside); err != 
 	}
 	deltas := unhashedDeltas{}
 	if srcParent.Valid {
-		deltas[srcParent.Int64] -= n
+		deltas.add(&srcParent.Int64, -n.unhashed, -n.sampled)
 	}
 	if dstParent.Valid {
-		deltas[dstParent.Int64] += n
+		deltas.add(&dstParent.Int64, n.unhashed, n.sampled)
 	}
 	if err := bumpUnhashed(tx, deltas); err != nil {
 		return 0, 0, err
@@ -183,7 +182,8 @@ WHERE s.parent_id = ? ORDER BY s.name`, dst, src)
 		return 0, 0, err
 	}
 	// src's subtree, children re-parented or merged included, now counts under dst
-	if _, err := tx.Exec("UPDATE dir SET unhashed_below = unhashed_below + (SELECT unhashed_below FROM dir WHERE id = ?) WHERE id = ?", src, dst); err != nil {
+	if _, err := tx.Exec(`UPDATE dir SET unhashed_below = dir.unhashed_below + s.unhashed_below, sampled_below = dir.sampled_below + s.sampled_below
+FROM (SELECT unhashed_below, sampled_below FROM dir WHERE id = ?) s WHERE dir.id = ?`, src, dst); err != nil {
 		return 0, 0, err
 	}
 	// leftover clashing tags go with src via ON DELETE CASCADE

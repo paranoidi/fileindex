@@ -896,7 +896,7 @@ func TestFastHashLifecycle(t *testing.T) {
 	d := indextest.New(t)
 	addFast(t, d, "/m", "a", 9000, "h")
 	files, err := d.DirFiles("/m")
-	if r := files["a"]; err != nil || r.Hashed || !r.Fast {
+	if r := files["a"]; err != nil || r.Hashed || !r.Sampled {
 		t.Fatalf("DirFiles = %+v, %v", files, err)
 	}
 	if n, err := d.CountUnhashed("/m", true); err != nil || n != 0 {
@@ -909,7 +909,7 @@ func TestFastHashLifecycle(t *testing.T) {
 	if _, err := d.CommitDiscovered([]db.DiscoveredFile{{Dir: "/m", Name: "a", Size: 9001, Mtime: time.Unix(1700000001, 0)}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if files, _ := d.DirFiles("/m"); files["a"].Fast {
+	if files, _ := d.DirFiles("/m"); files["a"].Sampled {
 		t.Error("fast hash survived a change")
 	}
 	// a full hash replaces it, and a late fast hash can't come back beside it
@@ -922,7 +922,7 @@ func TestFastHashLifecycle(t *testing.T) {
 	if _, err := d.CommitScanBatch([]db.ScannedFile{full}); err != nil {
 		t.Fatal(err)
 	}
-	if files, _ := d.DirFiles("/m"); !files["a"].Hashed || files["a"].Fast {
+	if files, _ := d.DirFiles("/m"); !files["a"].Hashed || files["a"].Sampled {
 		t.Errorf("after full hash: %+v", files["a"])
 	}
 }
@@ -1645,6 +1645,26 @@ func TestMigrateV12(t *testing.T) {
 	}
 }
 
+// A v15 DB gains the sampled counts, counted from its instances.
+func TestMigrateV15(t *testing.T) {
+	d := indextest.New(t)
+	indextest.AddFile(t, d, "/m/a/harbor.txt", "harbor")
+	addFast(t, d, "/m/a/b", "meadow", 30000, "h")
+	indextest.AddUnhashed(t, d, "/m/c/orchard", 3)
+	dbaccess.Exec(t, d, dbaccess.SampledV15)
+	if err := d.RequireSchema(); err != db.ErrOutdatedSchema {
+		t.Fatalf("RequireSchema = %v", err)
+	}
+	var out strings.Builder
+	if err := d.Upgrade(&out); err != nil || !strings.Contains(out.String(), "schema v16") || strings.Contains(out.String(), "schema v15") {
+		t.Fatalf("Upgrade: %v, %q", err, out.String())
+	}
+	if err := d.RequireSchema(); err != nil {
+		t.Fatal(err)
+	}
+	checkUnhashed(t, d)
+}
+
 // A v13 DB gains the unhashed counts, counted from its instances.
 func TestMigrateV13(t *testing.T) {
 	d := indextest.New(t)
@@ -1654,6 +1674,9 @@ func TestMigrateV13(t *testing.T) {
 		{Dir: "/m/c", Name: "orchard", Size: 3, Mtime: time.Unix(1700000000, 0)},
 		{Dir: "/m/c", Name: "lantern", Size: 3, Mtime: time.Unix(1700000000, 0)},
 	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CommitScanBatch([]db.ScannedFile{{Dir: "/m/c", Name: "lantern", Size: 3, Mtime: time.Unix(1700000000, 0), Sample: "h"}}); err != nil {
 		t.Fatal(err)
 	}
 	dbaccess.Exec(t, d, dbaccess.UnhashedV13)

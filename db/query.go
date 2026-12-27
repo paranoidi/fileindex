@@ -104,6 +104,8 @@ type Found struct {
 	Mtime time.Time // zero when NULL
 	// Hashed is false while the instance waits to be hashed (dirs: always true).
 	Hashed bool
+	// Sampled is true while it waits with its sample hashed (dirs: always false).
+	Sampled bool
 }
 
 // FindByName matches basenames under the dir rootDir (not rootDir itself; a
@@ -176,7 +178,8 @@ func (d *DB) FindByWords(query string, rootDir string) ([]Found, error) {
 
 // findFiles returns the instances under root matching cond, sorted by name.
 func (d *DB) findFiles(cond string, root int64, args ...any) ([]Found, error) {
-	rows, err := d.sql.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL
+	rows, err := d.sql.Query(treeCTE+`SELECT i.dir_id, i.filename, i.size, i.mtime, i.file_id IS NOT NULL,
+i.file_id IS NULL AND i.sha256_sample IS NOT NULL
 FROM instance i
 WHERE i.dir_id IN (SELECT id FROM dir_tree) AND `+cond+`
 ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
@@ -189,7 +192,7 @@ ORDER BY i.filename, i.id`, append([]any{root}, args...)...)
 		var f Found
 		var dir int64
 		var mtime sql.NullInt64
-		if err := rows.Scan(&dir, &f.Name, &f.Size, &mtime, &f.Hashed); err != nil {
+		if err := rows.Scan(&dir, &f.Name, &f.Size, &mtime, &f.Hashed, &f.Sampled); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -220,7 +223,9 @@ type ListedFile struct {
 	Mtime time.Time // zero when NULL
 	// Hashed is false while the file waits to be hashed.
 	Hashed bool
-	Tags   []string
+	// Sampled is true while it waits with its sample hashed.
+	Sampled bool
+	Tags    []string
 }
 
 // ListedDir is one subdir row of a directory listing.
@@ -229,6 +234,8 @@ type ListedDir struct {
 	Tags []string
 	// Unhashed is true while an instance under the dir waits to be hashed.
 	Unhashed bool
+	// NoHash is true while one of those has no sample either.
+	NoHash bool
 }
 
 // ListDir returns the files and subdirs of the dir at path, each sorted by
@@ -248,7 +255,8 @@ func (d *DB) listDir(id int64) (files []ListedFile, subdirs []ListedDir, err err
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := d.sql.Query(`SELECT i.filename, i.size, i.mtime, i.file_id IS NOT NULL
+	rows, err := d.sql.Query(`SELECT i.filename, i.size, i.mtime, i.file_id IS NOT NULL,
+i.file_id IS NULL AND i.sha256_sample IS NOT NULL
 FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	if err != nil {
 		return nil, nil, err
@@ -256,7 +264,7 @@ FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	for rows.Next() {
 		var f ListedFile
 		var mtime sql.NullInt64
-		if err := rows.Scan(&f.Name, &f.Size, &mtime, &f.Hashed); err != nil {
+		if err := rows.Scan(&f.Name, &f.Size, &mtime, &f.Hashed, &f.Sampled); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -272,14 +280,14 @@ FROM instance i WHERE i.dir_id = ? ORDER BY i.filename`, id)
 	if tags, err = d.tagsByName(subdirTags, id); err != nil {
 		return nil, nil, err
 	}
-	rows, err = d.sql.Query("SELECT name, unhashed_below > 0 FROM dir WHERE parent_id = ? ORDER BY name", id)
+	rows, err = d.sql.Query("SELECT name, unhashed_below > 0, unhashed_below > sampled_below FROM dir WHERE parent_id = ? ORDER BY name", id)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var s ListedDir
-		if err := rows.Scan(&s.Name, &s.Unhashed); err != nil {
+		if err := rows.Scan(&s.Name, &s.Unhashed, &s.NoHash); err != nil {
 			return nil, nil, err
 		}
 		s.Tags = tags[s.Name]

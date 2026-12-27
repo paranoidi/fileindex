@@ -386,7 +386,7 @@ walk:
 				}
 				if rec, ok := recorded[filepath.Base(p)]; ok && rec.Same(fi.Size(), fi.ModTime()) {
 					write = false // unchanged: nothing to write
-					if rec.Hashed || (opt.Fast && rec.Fast) {
+					if rec.Hashed || (opt.Fast && rec.Sampled) {
 						res.Skipped++
 					} else {
 						found++ // waits for phase 2

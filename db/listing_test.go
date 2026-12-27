@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -54,7 +55,7 @@ func TestDirListings(t *testing.T) {
 		t.Errorf("SubdirFileCounts = %v, %v", got, err)
 	}
 	subs, err := d.Subdirs("/m")
-	if err != nil || !reflect.DeepEqual(subs, map[string]db.ListedDir{"sub": {Name: "sub", Unhashed: true}}) {
+	if err != nil || !reflect.DeepEqual(subs, map[string]db.ListedDir{"sub": {Name: "sub", Unhashed: true, NoHash: true}}) {
 		t.Errorf("Subdirs = %v, %v", subs, err)
 	}
 	if subs, err = d.Subdirs("/m/sub"); err != nil || subs["deep"].Unhashed != true {
@@ -271,5 +272,84 @@ func TestTagNames(t *testing.T) {
 	indextest.AddTag(t, d, "/m/a", "apple")
 	if got, err := d.TagNames(context.Background()); err != nil || !slices.Equal(got, []string{"apple", "zebra"}) {
 		t.Errorf("TagNames = %v, %v", got, err)
+	}
+}
+
+// Sampled marks a fast-hashed file in every listing, and NoHash a subdir holding a file with
+// neither a full hash nor a sample.
+func TestSampledListings(t *testing.T) {
+	d := indextest.New(t)
+	for _, p := range []string{"/m/done/kettle", "/m/fast/candle", "/m/mixed/saddle", "/m/mixed/anchor", "/m/pillow", "/m/bottle", "/m/ribbon"} {
+		indextest.AddFile(t, d, p, p)
+	}
+	indextest.MarkSampled(t, d, "/m/fast/candle")
+	indextest.MarkSampled(t, d, "/m/mixed/saddle")
+	indextest.MarkUnhashed(t, d, "/m/mixed/anchor")
+	indextest.MarkSampled(t, d, "/m/pillow")
+	indextest.MarkUnhashed(t, d, "/m/bottle")
+	indextest.AddTag(t, d, "/m/pillow", "soft")
+	checkUnhashed(t, d)
+
+	type state struct{ hashed, sampled bool }
+	want := map[string]state{"bottle": {}, "pillow": {sampled: true}, "ribbon": {hashed: true}}
+	check := func(from, name string, hashed, sampled bool) {
+		t.Helper()
+		if got := (state{hashed, sampled}); got != want[name] {
+			t.Errorf("%s %s = %+v, want %+v", from, name, got, want[name])
+		}
+	}
+	files, subdirs, err := d.ListDir("/m")
+	if err != nil || len(files) != 3 {
+		t.Fatalf("ListDir = %v, %v", files, err)
+	}
+	for _, f := range files {
+		check("ListDir", f.Name, f.Hashed, f.Sampled)
+	}
+	entries, err := d.FilesUnder("/m", false)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("FilesUnder = %v, %v", entries, err)
+	}
+	for _, e := range entries {
+		name := filepath.Base(e.Path)
+		check("FilesUnder", name, e.Hashed, e.Sampled)
+		check("Entry.Recorded", name, e.Recorded().Hashed, e.Recorded().Sampled)
+	}
+	recorded, err := d.DirFiles("/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range want {
+		check("DirFiles", name, recorded[name].Hashed, recorded[name].Sampled)
+		info, found, err := d.FileInfo("/m/" + name)
+		if err != nil || !found {
+			t.Fatalf("FileInfo %s: %v, %v", name, found, err)
+		}
+		check("FileInfo", name, info.Hashed, info.Sampled)
+		check("FileRecord.Recorded", name, info.Recorded().Hashed, info.Recorded().Sampled)
+		hits, err := d.FindByName(name, "/m", true, false)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("FindByName %s = %v, %v", name, hits, err)
+		}
+		check("FindByName", name, hits[0].Hashed, hits[0].Sampled)
+	}
+	matches, err := d.TagMatches(context.Background(), []string{"soft"}, true)
+	if err != nil || len(matches.Files) != 1 {
+		t.Fatalf("TagMatches = %v, %v", matches.Files, err)
+	}
+	for _, fs := range matches.Files {
+		check("TagMatches", fs[0].Name, fs[0].Hashed, fs[0].Sampled)
+	}
+
+	dirs := map[string][2]bool{"done": {false, false}, "fast": {true, false}, "mixed": {true, true}}
+	byName, err := d.Subdirs("/m")
+	if err != nil || len(subdirs) != len(dirs) || len(byName) != len(dirs) {
+		t.Fatalf("subdirs = %v, %v, %v", subdirs, byName, err)
+	}
+	for _, s := range subdirs {
+		for _, got := range []db.ListedDir{s, byName[s.Name]} {
+			if flags := [2]bool{got.Unhashed, got.NoHash}; flags != dirs[s.Name] {
+				t.Errorf("%s: Unhashed, NoHash = %v, want %v", s.Name, flags, dirs[s.Name])
+			}
+		}
 	}
 }
